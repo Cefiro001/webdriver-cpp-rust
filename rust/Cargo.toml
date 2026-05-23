@@ -1,0 +1,14 @@
+[package]
+name = "rswebdriver"
+version = "0.1.0"
+edition = "2024"
+description = "Small std-only WebDriver client for Rust"
+license = "MIT"
+
+[lib]
+name = "rswebdriver"
+path = "src/lib.rs"
+
+[[example]]
+name = "basic_sample"
+path = "examples/basic_sample.rs"

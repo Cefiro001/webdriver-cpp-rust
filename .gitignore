@@ -1,0 +1,10 @@
+build/
+target/
+.vs/
+.vscode/
+*.user
+*.suo
+*.log
+drivers/
+webdriver-http.log
+webdriver-service.log
