@@ -29,6 +29,14 @@ cmake -S . -B build -A x64
 cmake --build build --config Release
 ```
 
+Visual Studio 2026 (`.slnx`):
+
+```powershell
+& "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\amd64\MSBuild.exe" .\cppwebdriver.slnx /m /p:Configuration=Release /p:Platform=x64
+```
+
+يمكنك أيضا فتح `cppwebdriver.slnx` مباشرة في Visual Studio 2026 وبناء `Debug|x64` أو `Release|x64`. تكتب المخرجات في `bin\x64\<Configuration>\`.
+
 Linux:
 
 ```bash

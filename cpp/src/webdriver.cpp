@@ -364,20 +364,20 @@ private:
     {
         if (std::holds_alternative<std::nullptr_t>(value_)) {
             stream << "null";
-        } else if (const auto* value = std::get_if<bool>(&value_)) {
-            stream << (*value ? "true" : "false");
-        } else if (const auto* value = std::get_if<double>(&value_)) {
-            if (std::isfinite(*value) && std::floor(*value) == *value) {
-                stream << static_cast<std::int64_t>(*value);
+        } else if (const auto* bool_value = std::get_if<bool>(&value_)) {
+            stream << (*bool_value ? "true" : "false");
+        } else if (const auto* number_value = std::get_if<double>(&value_)) {
+            if (std::isfinite(*number_value) && std::floor(*number_value) == *number_value) {
+                stream << static_cast<std::int64_t>(*number_value);
             } else {
-                stream << std::setprecision(17) << *value;
+                stream << std::setprecision(17) << *number_value;
             }
-        } else if (const auto* value = std::get_if<std::string>(&value_)) {
-            write_string(stream, *value);
-        } else if (const auto* value = std::get_if<Array>(&value_)) {
+        } else if (const auto* string_value = std::get_if<std::string>(&value_)) {
+            write_string(stream, *string_value);
+        } else if (const auto* array_value = std::get_if<Array>(&value_)) {
             stream << '[';
             bool first = true;
-            for (const auto& item : *value) {
+            for (const auto& item : *array_value) {
                 if (!first) {
                     stream << ',';
                 }
@@ -1007,12 +1007,12 @@ private:
             header_map[std::move(name)] = std::move(value);
         }
 
-        if (const auto found = header_map.find("transfer-encoding"); found != header_map.end() && lower_ascii(found->second).find("chunked") != std::string::npos) {
+        if (const auto transfer_encoding = header_map.find("transfer-encoding"); transfer_encoding != header_map.end() && lower_ascii(transfer_encoding->second).find("chunked") != std::string::npos) {
             body = decode_chunked_body(body);
-        } else if (const auto found = header_map.find("content-length"); found != header_map.end()) {
+        } else if (const auto content_length = header_map.find("content-length"); content_length != header_map.end()) {
             std::size_t parsed = 0;
-            const auto length_ull = std::stoull(found->second, &parsed, 10);
-            if (parsed != found->second.size() || length_ull > std::numeric_limits<std::size_t>::max()) {
+            const auto length_ull = std::stoull(content_length->second, &parsed, 10);
+            if (parsed != content_length->second.size() || length_ull > std::numeric_limits<std::size_t>::max()) {
                 throw std::runtime_error("Invalid Content-Length header.");
             }
             const auto length = static_cast<std::size_t>(length_ull);
