@@ -80,6 +80,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="include\cppwebdriver\webdriver.hpp" />
+    <ClInclude Include="src\driver_peer.hpp" />
+    <ClInclude Include="src\log_file.hpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="src\webdriver.cpp" />

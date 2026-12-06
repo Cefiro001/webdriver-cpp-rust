@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Поле | По умолчанию | Описание |
 | --- | --- | --- |
 | `enabled` | `false` | Включает отладочные журналы. |
-| `dump_http` | `false` | Записывает HTTP-запросы и ответы WebDriver. |
+| `dump_http` | `false` | Записывает только метод HTTP, код состояния и размеры тел сообщений. |
 | `keep_driver_alive` | `false` | Не завершает принудительно процесс драйвера при закрытии. |
 | `log_path` | `None` | Путь HTTP-журнала. Если пусто, используется `webdriver-http.log`. |
 
@@ -142,6 +142,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Поиск драйвера
 
-Порядок поиска: `ServiceOptions::driver_executable`, переменные окружения, текущий рабочий каталог, `./drivers`, затем `PATH`.
+Порядок поиска: `ServiceOptions::driver_executable`, переменные окружения, затем каталоги из `PATH`, заданные абсолютными путями.
 
 Переменные: Firefox использует `GECKODRIVER` / `WEBDRIVER_FIREFOX_DRIVER`, Chrome использует `CHROMEDRIVER` / `WEBDRIVER_CHROME_DRIVER`, Edge использует `MSEDGEDRIVER` / `WEBDRIVER_EDGE_DRIVER`.

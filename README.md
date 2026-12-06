@@ -29,9 +29,11 @@ Driver executables are searched in this order:
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. Current working directory
-4. `./drivers`
-5. `PATH`
+3. Absolute directories in `PATH`
+
+To use a driver stored alongside the project, set `service.driver_executable` to its exact path. Auto-start verifies that the connected loopback socket belongs to the child before sending each request. Linux requires access to the child's descriptors through procfs. With auto-start disabled, the caller selects and trusts the existing service.
+
+HTTP diagnostics record the method, status and byte counts. When specifying a debug or service log, use a private directory and a regular file owned by the running account. Existing logs with broad permissions, linked paths and Windows network or device paths are rejected. On Windows use an ordinary local drive path. Choose a new filename when migrating a legacy log with broader access.
 
 On Windows, executable names use `.exe`. On Linux, they do not.
 

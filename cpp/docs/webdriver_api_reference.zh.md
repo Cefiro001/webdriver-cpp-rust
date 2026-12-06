@@ -117,7 +117,7 @@ struct By {
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `false` | 启用调试日志。 |
-| `dump_http` | `false` | 记录 WebDriver HTTP 请求和响应。 |
+| `dump_http` | `false` | 仅记录 HTTP 方法、状态码和消息体大小。 |
 | `keep_driver_alive` | `false` | 关闭时不强制结束驱动进程。 |
 | `log_path` | 空 | HTTP 日志路径，空时使用 `webdriver-http.log`。 |
 
@@ -173,6 +173,6 @@ struct By {
 
 ## 驱动查找
 
-查找顺序: `ServiceOptions::driver_executable`、环境变量、当前工作目录、`./drivers`、`PATH`。
+查找顺序：`ServiceOptions::driver_executable`、环境变量、`PATH` 中以绝对路径指定的目录。
 
 环境变量: Firefox 使用 `GECKODRIVER` / `WEBDRIVER_FIREFOX_DRIVER`，Chrome 使用 `CHROMEDRIVER` / `WEBDRIVER_CHROME_DRIVER`，Edge 使用 `MSEDGEDRIVER` / `WEBDRIVER_EDGE_DRIVER`。

@@ -29,9 +29,7 @@ Les exécutables de pilote sont recherchés dans cet ordre:
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. Répertoire de travail courant
-4. `./drivers`
-5. `PATH`
+3. Répertoires de `PATH` désignés par un chemin absolu
 
 Sous Windows, les noms d'exécutables utilisent `.exe`. Sous Linux, ils n'ont pas d'extension.
 

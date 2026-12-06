@@ -29,9 +29,7 @@
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. 当前工作目录
-4. `./drivers`
-5. `PATH`
+3. `PATH` 中以绝对路径指定的目录
 
 在 Windows 上使用带 `.exe` 的文件名。在 Linux 上不使用扩展名。
 
