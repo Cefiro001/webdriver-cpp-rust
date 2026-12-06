@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn json_budget_counts_nested_values_and_duplicate_members() {
+    let input = r#"{"items":[0,1],"items":[]}"#;
+    for budget in [4, 5] {
+        let mut parser = JsonParser::new(input);
+        parser.values_remaining = budget;
+        assert_eq!(parser.parse().is_ok(), budget == 5);
+    }
+    let mut parser = JsonParser::new(r#"{"next":true}"#);
+    parser.values_remaining = 1;
+    let error = parser.parse().unwrap_err().to_string();
+    assert!(error.contains("value count") && error.ends_with("offset=1"));
+}
+
+#[test]
 fn depth_boundary_applies_to_arrays_and_objects() {
     for (open, close) in [("[", "]"), (r#"{"value":"#, "}")] {
         for depth in [64, 65] {

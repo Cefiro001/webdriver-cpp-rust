@@ -1066,6 +1066,7 @@ impl Json {
 struct JsonParser<'a> {
     input: &'a [u8],
     pos: usize,
+    values_remaining: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -1073,6 +1074,7 @@ impl<'a> JsonParser<'a> {
         Self {
             input: input.as_bytes(),
             pos: 0,
+            values_remaining: 65_536,
         }
     }
 
@@ -1089,7 +1091,16 @@ impl<'a> JsonParser<'a> {
         Ok(value)
     }
 
+    fn require_value_slot(&self) -> Result<()> {
+        if self.values_remaining == 0 {
+            return Err(self.error("JSON response exceeds the supported value count."));
+        }
+        Ok(())
+    }
+
     fn parse_value(&mut self, depth: u32) -> Result<Json> {
+        self.require_value_slot()?;
+        self.values_remaining -= 1;
         self.skip_ws();
         let Some(ch) = self.peek() else {
             return Err(self.error("Unexpected end of JSON."));
@@ -1126,6 +1137,7 @@ impl<'a> JsonParser<'a> {
             return Ok(Json::Object(object));
         }
         loop {
+            self.require_value_slot()?;
             self.skip_ws();
             let key = self.parse_string()?;
             self.skip_ws();

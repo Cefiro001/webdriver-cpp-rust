@@ -35,6 +35,7 @@ if(WIN32)
             Ws2_32
             Iphlpapi
             Advapi32
+            ntdll
     )
 else()
     find_package(Threads REQUIRED)

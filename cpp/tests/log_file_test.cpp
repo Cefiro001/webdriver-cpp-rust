@@ -28,7 +28,16 @@ int main() {
         fs::create_hard_link(path, alias);
         if (!rejected(path) || !rejected(alias)) throw std::runtime_error("Log accepted a hard link.");
         fs::remove(alias);
-#ifndef _WIN32
+#ifdef _WIN32
+        {
+            cppwebdriver::detail::LogFile held(CreateFileW(path.parent_path().c_str(), DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+            const auto pending = path.parent_path() / "pending.log";
+            if (held.get() == INVALID_HANDLE_VALUE || !rejected(pending) || fs::exists(pending))
+                throw std::runtime_error("Log creation did not require a stable parent.");
+        }
+#else
         const auto link = dir / "directory-link";
         fs::create_directory_symlink(path.parent_path(), link);
         if (!rejected(link / "other.log") || fs::exists(path.parent_path() / "other.log"))

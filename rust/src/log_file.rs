@@ -103,7 +103,7 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{OsStr, c_void};
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -118,10 +118,24 @@ mod platform {
     const PRIVATE_ACL: &str = "D:P(A;;FA;;;OW)";
 
     #[repr(C)]
-    struct SecurityAttributes {
+    struct UnicodeString {
+        length: u16,
+        capacity: u16,
+        buffer: *mut u16,
+    }
+    #[repr(C)]
+    struct ObjectAttributes {
         length: u32,
+        root: RawHandle,
+        name: *mut UnicodeString,
+        flags: u32,
         descriptor: Ptr,
-        inherit: i32,
+        security_qos: Ptr,
+    }
+    #[repr(C)]
+    struct IoStatusBlock {
+        status_or_pointer: usize,
+        information: usize,
     }
     #[repr(C)]
     struct FileInfo {
@@ -134,19 +148,27 @@ mod platform {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            attr: *const SecurityAttributes,
-            disposition: u32,
-            flags: u32,
-            template: RawHandle,
-        ) -> RawHandle;
         fn GetFileInformationByHandle(file: RawHandle, info: *mut FileInfo) -> i32;
         fn GetFileType(file: RawHandle) -> u32;
         fn LocalFree(allocation: Ptr) -> Ptr;
         fn GetCurrentProcess() -> RawHandle;
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+        fn NtCreateFile(
+            handle: *mut RawHandle,
+            access: u32,
+            attributes: *mut ObjectAttributes,
+            status: *mut IoStatusBlock,
+            allocation_size: *const i64,
+            file_attributes: u32,
+            share: u32,
+            disposition: u32,
+            options: u32,
+            extended_attributes: Ptr,
+            extended_length: u32,
+        ) -> i32;
     }
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -251,26 +273,67 @@ mod platform {
         }
         Ok(())
     }
-    fn pin_directory(dir: &Path) -> io::Result<File> {
-        // Denying write/delete sharing pins the name and prevents reparse changes.
-        let open = || {
-            fs::OpenOptions::new()
-                .access_mode(0x80)
-                .share_mode(1)
-                .custom_flags(0x0200_0000 | OPEN_REPARSE)
-                .open(dir)
+    // Open one name relative to the verified directory, including on creation.
+    fn open_component(
+        parent: &File,
+        name: &OsStr,
+        directory: bool,
+        descriptor: Ptr,
+    ) -> io::Result<File> {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const READ_ATTRIBUTES: u32 = 0x80;
+        const TRAVERSE: u32 = 0x20;
+        const APPEND_DATA: u32 = 4;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        const FILE_OPEN_IF: u32 = 3;
+        const SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+        const DIRECTORY_FILE: u32 = 1;
+        const NON_DIRECTORY_FILE: u32 = 0x40;
+        let (rights, sharing, kind) = if directory {
+            (TRAVERSE, 1, DIRECTORY_FILE)
+        } else {
+            (APPEND_DATA | READ_CONTROL, 3, NON_DIRECTORY_FILE)
         };
-        let file = match open() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if let Err(err) = fs::create_dir(dir)
-                    && err.kind() != io::ErrorKind::AlreadyExists
-                {
-                    return Err(err);
-                }
-                open()?
+        let mut wide: Vec<_> = name.encode_wide().collect();
+        let length = u16::try_from(size_of_val(wide.as_slice())).map_err(|_| unsafe_path())?;
+        let mut name = UnicodeString {
+            length,
+            capacity: length,
+            buffer: wide.as_mut_ptr(),
+        };
+        let mut attributes = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root: parent.as_raw_handle(),
+            name: &mut name,
+            flags: 0x40, // OBJ_CASE_INSENSITIVE
+            descriptor,
+            security_qos: null_mut(),
+        };
+        unsafe {
+            let mut handle = null_mut();
+            let mut status = zeroed();
+            let result = NtCreateFile(
+                &mut handle,
+                SYNCHRONIZE | READ_ATTRIBUTES | rights,
+                &mut attributes,
+                &mut status,
+                std::ptr::null(),
+                0x80,
+                sharing,
+                FILE_OPEN_IF,
+                OPEN_REPARSE | SYNCHRONOUS_IO_NONALERT | kind,
+                null_mut(),
+                0,
+            );
+            if result < 0 {
+                return Err(io::Error::from_raw_os_error(
+                    RtlNtStatusToDosError(result) as i32
+                ));
             }
-            result => result?,
-        };
+            Ok(File::from_raw_handle(handle))
+        }
+    }
+    fn pin_directory(file: File) -> io::Result<File> {
         let metadata = file.metadata()?;
         if !metadata.is_dir() || metadata.file_attributes() & REPARSE != 0 {
             return Err(unsafe_path());
@@ -289,7 +352,12 @@ mod platform {
         }
         let mut directory = PathBuf::from(prefix.as_os_str());
         directory.push(r"\");
-        let mut pins = vec![pin_directory(&directory)?];
+        let root = fs::OpenOptions::new()
+            .access_mode(0x20 | 0x80)
+            .share_mode(7)
+            .custom_flags(0x0200_0000 | OPEN_REPARSE)
+            .open(directory)?;
+        let mut pins = vec![pin_directory(root)?];
         for part in path.components() {
             if let Component::Normal(name) = part {
                 let wide = name.encode_wide().collect::<Vec<_>>();
@@ -299,10 +367,12 @@ mod platform {
             }
         }
         for part in components {
-            directory.push(part);
-            pins.push(pin_directory(&directory)?);
+            if let Component::Normal(name) = part {
+                let child = open_component(pins.last().unwrap(), name, true, null_mut())?;
+                pins.push(pin_directory(child)?);
+            }
         }
-        let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let name = path.file_name().ok_or_else(unsafe_path)?;
         let sddl: Vec<_> = PRIVATE_ACL.encode_utf16().chain(Some(0)).collect();
         let file = unsafe {
             let mut descriptor = null_mut();
@@ -316,25 +386,8 @@ mod platform {
                 return Err(io::Error::last_os_error());
             }
             let descriptor = Local(descriptor);
-            let attr = SecurityAttributes {
-                length: size_of::<SecurityAttributes>() as u32,
-                descriptor: descriptor.0,
-                inherit: 0,
-            };
-            // Append + read attributes/security, without delete sharing, even for existing logs.
-            let handle = CreateFileW(
-                name.as_ptr(),
-                4 | 0x80 | 0x0002_0000,
-                3,
-                &attr,
-                4,
-                OPEN_REPARSE,
-                null_mut(),
-            );
-            if handle == -1isize as RawHandle {
-                return Err(io::Error::last_os_error());
-            }
-            let file = File::from_raw_handle(handle);
+            let file = open_component(pins.last().unwrap(), name, false, descriptor.0)?;
+            let handle = file.as_raw_handle();
             let mut info: FileInfo = zeroed();
             if GetFileType(handle) != 1
                 || GetFileInformationByHandle(handle, &mut info) == 0
@@ -358,8 +411,12 @@ mod tests {
 
     #[test]
     fn private_logs_append_and_reject_another_link() {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("webdriver-log-{}-{nonce}", std::process::id()));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("webdriver-log-{}-{nonce}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let path = root.join("logs").join("driver.log");
         open(&path).unwrap().write_all(b"first\n").unwrap();
@@ -373,6 +430,21 @@ mod tests {
         assert!(open(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), expected);
         fs::remove_file(alias).unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Hold DELETE access to an ordinary directory while attempting to create a log.
+            let _held = fs::OpenOptions::new()
+                .access_mode(0x0001_0000)
+                .share_mode(7)
+                .custom_flags(0x0200_0000)
+                .open(path.parent().unwrap())
+                .unwrap();
+            let pending = path.with_file_name("pending.log");
+            assert!(open(&pending).is_err());
+            assert!(!pending.exists());
+        }
 
         #[cfg(target_os = "linux")]
         {

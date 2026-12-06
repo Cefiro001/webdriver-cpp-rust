@@ -437,8 +437,17 @@ public:
     }
 
 private:
+    void require_value_slot() const
+    {
+        if (values_remaining_ == 0) {
+            fail("JSON response exceeds the supported value count.");
+        }
+    }
+
     Json parse_value(unsigned depth)
     {
+        require_value_slot();
+        --values_remaining_;
         skip_ws();
         if (pos_ >= input_.size()) {
             fail("Unexpected end of JSON.");
@@ -480,6 +489,7 @@ private:
             return Json(std::move(object));
         }
         while (true) {
+            require_value_slot();
             skip_ws();
             const auto key = parse_string();
             skip_ws();
@@ -682,6 +692,7 @@ private:
 
     std::string_view input_;
     std::size_t pos_ = 0;
+    std::size_t values_remaining_ = 65'536;
 };
 
 struct HttpResponse {

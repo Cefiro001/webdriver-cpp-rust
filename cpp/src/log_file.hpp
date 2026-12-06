@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cerrno>
+#include <climits>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -10,10 +11,12 @@
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <winternl.h>
 #include <Aclapi.h>
 #include <sddl.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "ntdll.lib")
 #endif
 #else
 #include <fcntl.h>
@@ -69,6 +72,27 @@ inline std::runtime_error unsafe_log() {
 }
 
 #ifdef _WIN32
+// Resolve exactly one name against an already verified directory object.
+inline LogFile open_log_component(HANDLE parent, const std::filesystem::path& part,
+                                  bool directory, PSECURITY_DESCRIPTOR descriptor = nullptr) {
+    const auto& name = part.native();
+    if (name.empty() || name.size() > USHRT_MAX / sizeof(wchar_t)) throw unsafe_log();
+    const auto size = static_cast<USHORT>(name.size() * sizeof(wchar_t));
+    UNICODE_STRING relative{size, size, const_cast<PWSTR>(name.data())};
+    OBJECT_ATTRIBUTES attributes{};
+    InitializeObjectAttributes(&attributes, &relative, OBJ_CASE_INSENSITIVE, parent, descriptor);
+    IO_STATUS_BLOCK status{};
+    HANDLE opened{};
+    const auto result = NtCreateFile(&opened,
+        SYNCHRONIZE | FILE_READ_ATTRIBUTES | (directory ? FILE_TRAVERSE : FILE_APPEND_DATA | READ_CONTROL),
+        &attributes, &status, nullptr, FILE_ATTRIBUTE_NORMAL,
+        directory ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
+        FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT |
+            (directory ? FILE_DIRECTORY_FILE : FILE_NON_DIRECTORY_FILE), nullptr, 0);
+    if (result < 0) throw unsafe_log();
+    return LogFile(opened);
+}
+
 // Verify the open file's owner and protected owner-only DACL. This also
 // prevents an existing, permissively shared log from exposing service output.
 inline void check_log_security(HANDLE file) {
@@ -110,38 +134,25 @@ inline LogFile open_log(const std::filesystem::path& path) {
 #ifdef _WIN32
     const auto drive = full_path.root_name().native();
     if (drive.size() != 2 || drive[1] != L':' || !full_path.has_root_directory()) throw unsafe_log();
-    // Keep each component open without write/delete sharing while walking.
-    // A junction cannot be installed or the directory exchanged between checks.
     std::vector<LogFile> ancestors;
-    fs::path prefix = full_path.root_path();
-    auto pin_directory = [&](const fs::path& dir) {
-        auto open_dir = [&] {
-            return CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
-                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        };
-        HANDLE h = open_dir();
-        if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
-            if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) throw unsafe_log();
-            h = open_dir();
-        }
-        LogFile pinned(h);
+    auto pin_directory = [&](LogFile pinned) {
         BY_HANDLE_FILE_INFORMATION info{};
-        if (h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(h, &info) ||
+        if (pinned.get() == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(pinned.get(), &info) ||
             !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
             (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) throw unsafe_log();
         ancestors.push_back(std::move(pinned));
     };
-    pin_directory(prefix);
+    pin_directory(LogFile(CreateFileW(full_path.root_path().c_str(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)));
     for (const auto& part : parent.relative_path()) {
-        if (part != ".") pin_directory(prefix /= part);
+        if (part != ".") pin_directory(open_log_component(ancestors.back().get(), part, true));
     }
     PSECURITY_DESCRIPTOR descriptor{};
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;OW)", SDDL_REVISION_1,
             &descriptor, nullptr)) throw unsafe_log();
     std::unique_ptr<void, decltype(&LocalFree)> security(descriptor, LocalFree);
-    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-    LogFile file(CreateFileW(full_path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, &attributes, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    auto file = open_log_component(ancestors.back().get(), full_path.filename(), false, descriptor);
     BY_HANDLE_FILE_INFORMATION info{};
     if (file.get() == INVALID_HANDLE_VALUE || GetFileType(file.get()) != FILE_TYPE_DISK ||
         !GetFileInformationByHandle(file.get(), &info) || info.nNumberOfLinks != 1 ||
