@@ -17,6 +17,12 @@ static bool rejected(const fs::path& path) {
 }
 
 int main() {
+#ifdef _WIN32
+    using cppwebdriver::detail::local_drive_type;
+    if (local_drive_type(DRIVE_REMOTE) || local_drive_type(DRIVE_UNKNOWN) ||
+        !local_drive_type(DRIVE_FIXED) || !local_drive_type(DRIVE_REMOVABLE) ||
+        !local_drive_type(DRIVE_RAMDISK)) return 1;
+#endif
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto dir = fs::temp_directory_path() / ("cppwebdriver-log-" + std::to_string(stamp));
     try {

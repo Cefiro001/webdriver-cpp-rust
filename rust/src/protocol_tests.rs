@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn id_locator_preserves_unicode_and_css_string_boundaries() {
+    let (strategy, selector) = protocol_locator(&By::id("入力🐱\"\\")).unwrap();
+    assert_eq!(strategy, "css selector");
+    assert_eq!(selector, "[id=\"入力🐱\\\"\\\\\"]");
+    assert!(protocol_locator(&By::id("a\0b")).is_err());
+}
+
+#[test]
 fn json_budget_counts_nested_values_and_duplicate_members() {
     let input = r#"{"items":[0,1],"items":[]}"#;
     for budget in [4, 5] {

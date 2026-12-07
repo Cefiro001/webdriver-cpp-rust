@@ -175,6 +175,9 @@ std::string percent_encode_path_segment(std::string_view value)
 
 std::string css_string_literal(std::string_view value)
 {
+    if (value.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument("A CSS attribute value cannot contain NUL.");
+    }
     std::string result = "\"";
     for (const auto raw : value) {
         const auto ch = static_cast<unsigned char>(raw);
@@ -190,25 +193,6 @@ std::string css_string_literal(std::string_view value)
         }
     }
     result.push_back('"');
-    return result;
-}
-
-std::string css_escape_identifier(std::string_view value)
-{
-    std::string result;
-    for (std::size_t index = 0; index < value.size(); ++index) {
-        const auto ch = static_cast<unsigned char>(value[index]);
-        const bool ascii_letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-        const bool digit = ch >= '0' && ch <= '9';
-        const bool safe = ascii_letter || digit || ch == '_' || ch == '-';
-        if (safe && !(index == 0 && digit)) {
-            result.push_back(static_cast<char>(ch));
-            continue;
-        }
-        std::ostringstream escaped;
-        escaped << '\\' << std::hex << std::uppercase << static_cast<int>(ch) << ' ';
-        result += escaped.str();
-    }
     return result;
 }
 
@@ -1654,7 +1638,7 @@ std::pair<std::string, std::string> protocol_locator(const By& by)
 {
     switch (by.strategy) {
     case LocatorStrategy::Id:
-        return {"css selector", "#" + css_escape_identifier(by.value)};
+        return {"css selector", "[id=" + css_string_literal(by.value) + "]"};
     case LocatorStrategy::Name:
         return {"css selector", "[name=" + css_string_literal(by.value) + "]"};
     case LocatorStrategy::CssSelector:
@@ -1737,53 +1721,6 @@ const std::string& WebDriverError::method() const noexcept { return method_; }
 const std::string& WebDriverError::path() const noexcept { return path_; }
 const std::string& WebDriverError::response_body() const noexcept { return response_body_; }
 
-WebElement::WebElement(WebDriver* driver, std::string element_id)
-    : driver_(driver), id_(std::move(element_id))
-{
-}
-
-const std::string& WebElement::id() const noexcept { return id_; }
-
-std::string WebElement::text()
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    return driver_->element_text(id_);
-}
-
-std::string WebElement::attribute(std::string_view name)
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    return driver_->element_attribute(id_, name);
-}
-
-void WebElement::click()
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    driver_->element_click(id_);
-}
-
-void WebElement::clear()
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    driver_->element_clear(id_);
-}
-
-void WebElement::send_keys(std::string_view text)
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    driver_->element_send_keys(id_, text);
-}
-
 class WebDriver::Impl {
 public:
     explicit Impl(WebDriverConfig config)
@@ -1836,7 +1773,7 @@ public:
         return json_string_at(response, {"value"});
     }
 
-    WebElement find_element(WebDriver* owner, const By& by)
+    WebElement find_element(const std::shared_ptr<Impl>& owner, const By& by)
     {
         const auto [using_value, locator_value] = protocol_locator(by);
         const auto response = command(
@@ -1850,7 +1787,7 @@ public:
         return WebElement(owner, element_id_from_json(*value));
     }
 
-    std::vector<WebElement> find_elements(WebDriver* owner, const By& by)
+    std::vector<WebElement> find_elements(const std::shared_ptr<Impl>& owner, const By& by)
     {
         const auto [using_value, locator_value] = protocol_locator(by);
         const auto response = command(
@@ -2033,7 +1970,7 @@ private:
 };
 
 WebDriver::WebDriver(WebDriverConfig config)
-    : impl_(std::make_unique<Impl>(std::move(config)))
+    : impl_(std::make_shared<Impl>(std::move(config)))
 {
 }
 
@@ -2069,16 +2006,32 @@ WebDriver WebDriver::edge(bool headless)
 void WebDriver::get(std::string_view url) { impl_->get(url); }
 std::string WebDriver::current_url() { return impl_->current_url(); }
 std::string WebDriver::title() { return impl_->title(); }
-WebElement WebDriver::find_element(const By& by) { return impl_->find_element(this, by); }
-std::vector<WebElement> WebDriver::find_elements(const By& by) { return impl_->find_elements(this, by); }
+WebElement WebDriver::find_element(const By& by) { return impl_->find_element(impl_, by); }
+std::vector<WebElement> WebDriver::find_elements(const By& by) { return impl_->find_elements(impl_, by); }
 std::vector<std::string> WebDriver::execute_script_strings(std::string_view script) { return impl_->execute_script_strings(script); }
 void WebDriver::set_implicit_wait(std::chrono::milliseconds timeout) { impl_->set_implicit_wait(timeout); }
 void WebDriver::quit() { impl_->quit(); }
 bool WebDriver::active() const noexcept { return impl_ != nullptr && impl_->active(); }
-std::string WebDriver::element_text(const std::string& element_id) { return impl_->element_text(element_id); }
-std::string WebDriver::element_attribute(const std::string& element_id, std::string_view name) { return impl_->element_attribute(element_id, name); }
-void WebDriver::element_click(const std::string& element_id) { impl_->element_click(element_id); }
-void WebDriver::element_clear(const std::string& element_id) { impl_->element_clear(element_id); }
-void WebDriver::element_send_keys(const std::string& element_id, std::string_view text) { impl_->element_send_keys(element_id, text); }
+WebElement::WebElement(std::weak_ptr<WebDriver::Impl> driver, std::string element_id)
+    : driver_(std::move(driver)), id_(std::move(element_id))
+{
+}
+
+const std::string& WebElement::id() const noexcept { return id_; }
+
+std::shared_ptr<WebDriver::Impl> WebElement::session() const
+{
+    auto driver = driver_.lock();
+    if (!driver || !driver->active()) {
+        throw std::logic_error("WebElement is not attached to an active WebDriver session.");
+    }
+    return driver;
+}
+
+std::string WebElement::text() { return session()->element_text(id_); }
+std::string WebElement::attribute(std::string_view name) { return session()->element_attribute(id_, name); }
+void WebElement::click() { session()->element_click(id_); }
+void WebElement::clear() { session()->element_clear(id_); }
+void WebElement::send_keys(std::string_view text) { session()->element_send_keys(id_, text); }
 
 } // namespace cppwebdriver

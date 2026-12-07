@@ -556,7 +556,7 @@ impl Inner {
     }
 
     fn find_element(&mut self, by: &By) -> Result<String> {
-        let (using, value) = protocol_locator(by);
+        let (using, value) = protocol_locator(by)?;
         let response = self.command(
             "POST",
             &self.session_path("/element"),
@@ -572,7 +572,7 @@ impl Inner {
     }
 
     fn find_elements(&mut self, by: &By) -> Result<Vec<String>> {
-        let (using, value) = protocol_locator(by);
+        let (using, value) = protocol_locator(by)?;
         let response = self.command(
             "POST",
             &self.session_path("/elements"),
@@ -1375,22 +1375,22 @@ fn make_browser_options(options: &BrowserOptions) -> Json {
     Json::Object(object)
 }
 
-fn protocol_locator(by: &By) -> (String, String) {
-    match by.strategy {
+fn protocol_locator(by: &By) -> Result<(String, String)> {
+    Ok(match by.strategy {
         LocatorStrategy::Id => (
             "css selector".to_string(),
-            format!("#{}", css_escape_identifier(&by.value)),
+            format!("[id={}]", css_string_literal(&by.value)?),
         ),
         LocatorStrategy::Name => (
             "css selector".to_string(),
-            format!("[name={}]", css_string_literal(&by.value)),
+            format!("[name={}]", css_string_literal(&by.value)?),
         ),
         LocatorStrategy::CssSelector => ("css selector".to_string(), by.value.clone()),
         LocatorStrategy::XPath => ("xpath".to_string(), by.value.clone()),
         LocatorStrategy::LinkText => ("link text".to_string(), by.value.clone()),
         LocatorStrategy::PartialLinkText => ("partial link text".to_string(), by.value.clone()),
         LocatorStrategy::TagName => ("tag name".to_string(), by.value.clone()),
-    }
+    })
 }
 
 fn element_id_from_json(value: &Json) -> Result<String> {
@@ -1671,7 +1671,10 @@ fn percent_encode_path_segment(value: &str) -> String {
     output
 }
 
-fn css_string_literal(value: &str) -> String {
+fn css_string_literal(value: &str) -> Result<String> {
+    if value.contains('\0') {
+        return Err(WebDriverError::new("A CSS attribute value cannot contain NUL."));
+    }
     let mut output = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -1684,22 +1687,7 @@ fn css_string_literal(value: &str) -> String {
         }
     }
     output.push('"');
-    output
-}
-
-fn css_escape_identifier(value: &str) -> String {
-    let mut output = String::new();
-    for (index, byte) in value.bytes().enumerate() {
-        let ascii_letter = byte.is_ascii_alphabetic();
-        let digit = byte.is_ascii_digit();
-        let safe = ascii_letter || digit || matches!(byte, b'_' | b'-');
-        if safe && !(index == 0 && digit) {
-            output.push(byte as char);
-        } else {
-            output.push_str(&format!("\\{byte:X} "));
-        }
-    }
-    output
+    Ok(output)
 }
 
 fn now_for_log() -> String {

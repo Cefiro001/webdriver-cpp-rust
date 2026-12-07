@@ -72,6 +72,21 @@ inline std::runtime_error unsafe_log() {
 }
 
 #ifdef _WIN32
+inline bool local_drive_type(UINT type) {
+    return type == DRIVE_FIXED || type == DRIVE_REMOVABLE || type == DRIVE_RAMDISK;
+}
+
+inline void check_local_volume(HANDLE root) {
+    // A network redirector has no local volume GUID path. Check the pinned
+    // root itself so a changed drive-letter mapping cannot redirect the walk.
+    constexpr DWORD flags = VOLUME_NAME_GUID | FILE_NAME_OPENED;
+    const auto size = GetFinalPathNameByHandleW(root, nullptr, 0, flags);
+    if (!size || size > 32768) throw unsafe_log();
+    std::wstring name(size, L'\0');
+    const auto length = GetFinalPathNameByHandleW(root, name.data(), size, flags);
+    if (!length || length >= size || !name.starts_with(LR"(\\?\Volume{)")) throw unsafe_log();
+}
+
 // Resolve exactly one name against an already verified directory object.
 inline LogFile open_log_component(HANDLE parent, const std::filesystem::path& part,
                                   bool directory, PSECURITY_DESCRIPTOR descriptor = nullptr) {
@@ -134,6 +149,7 @@ inline LogFile open_log(const std::filesystem::path& path) {
 #ifdef _WIN32
     const auto drive = full_path.root_name().native();
     if (drive.size() != 2 || drive[1] != L':' || !full_path.has_root_directory()) throw unsafe_log();
+    if (!local_drive_type(GetDriveTypeW(full_path.root_path().c_str()))) throw unsafe_log();
     std::vector<LogFile> ancestors;
     auto pin_directory = [&](LogFile pinned) {
         BY_HANDLE_FILE_INFORMATION info{};
@@ -145,6 +161,7 @@ inline LogFile open_log(const std::filesystem::path& path) {
     pin_directory(LogFile(CreateFileW(full_path.root_path().c_str(), FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr)));
+    check_local_volume(ancestors.back().get());
     for (const auto& part : parent.relative_path()) {
         if (part != ".") pin_directory(open_log_component(ancestors.back().get(), part, true));
     }

@@ -94,27 +94,7 @@ private:
     std::string response_body_;
 };
 
-class WebDriver;
-
-class WebElement {
-public:
-    WebElement() = default;
-
-    const std::string& id() const noexcept;
-    std::string text();
-    std::string attribute(std::string_view name);
-    void click();
-    void clear();
-    void send_keys(std::string_view text);
-
-private:
-    friend class WebDriver;
-
-    WebElement(WebDriver* driver, std::string element_id);
-
-    WebDriver* driver_ = nullptr;
-    std::string id_;
-};
+class WebElement;
 
 class WebDriver {
 public:
@@ -147,13 +127,28 @@ private:
     friend class WebElement;
 
     class Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
+};
 
-    std::string element_text(const std::string& element_id);
-    std::string element_attribute(const std::string& element_id, std::string_view name);
-    void element_click(const std::string& element_id);
-    void element_clear(const std::string& element_id);
-    void element_send_keys(const std::string& element_id, std::string_view text);
+class WebElement {
+public:
+    WebElement() = default;
+
+    const std::string& id() const noexcept;
+    std::string text();
+    std::string attribute(std::string_view name);
+    void click();
+    void clear();
+    void send_keys(std::string_view text);
+
+private:
+    friend class WebDriver;
+
+    WebElement(std::weak_ptr<WebDriver::Impl> driver, std::string element_id);
+
+    std::shared_ptr<WebDriver::Impl> session() const;
+    std::weak_ptr<WebDriver::Impl> driver_;
+    std::string id_;
 };
 
 } // namespace cppwebdriver

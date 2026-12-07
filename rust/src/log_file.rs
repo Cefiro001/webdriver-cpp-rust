@@ -148,6 +148,9 @@ mod platform {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, size: u32, flags: u32)
+        -> u32;
         fn GetFileInformationByHandle(file: RawHandle, info: *mut FileInfo) -> i32;
         fn GetFileType(file: RawHandle) -> u32;
         fn LocalFree(allocation: Ptr) -> Ptr;
@@ -333,6 +336,25 @@ mod platform {
             Ok(File::from_raw_handle(handle))
         }
     }
+    pub(super) fn local_drive_type(kind: u32) -> bool {
+        matches!(kind, 2 | 3 | 6) // removable, fixed, RAM disk
+    }
+    fn check_local_volume(root: &File) -> io::Result<()> {
+        // A local volume GUID must be available for this specific open root.
+        const FLAGS: u32 = 1 | 8; // VOLUME_NAME_GUID | FILE_NAME_OPENED
+        let handle = root.as_raw_handle();
+        let size = unsafe { GetFinalPathNameByHandleW(handle, null_mut(), 0, FLAGS) };
+        if size == 0 || size > 32768 {
+            return Err(unsafe_path());
+        }
+        let mut name = vec![0u16; size as usize];
+        let len = unsafe { GetFinalPathNameByHandleW(handle, name.as_mut_ptr(), size, FLAGS) };
+        let prefix: Vec<_> = r"\\?\Volume{".encode_utf16().collect();
+        if len == 0 || len >= size || !name[..len as usize].starts_with(&prefix) {
+            return Err(unsafe_path());
+        }
+        Ok(())
+    }
     fn pin_directory(file: File) -> io::Result<File> {
         let metadata = file.metadata()?;
         if !metadata.is_dir() || metadata.file_attributes() & REPARSE != 0 {
@@ -352,11 +374,16 @@ mod platform {
         }
         let mut directory = PathBuf::from(prefix.as_os_str());
         directory.push(r"\");
+        let drive: Vec<_> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+        if !local_drive_type(unsafe { GetDriveTypeW(drive.as_ptr()) }) {
+            return Err(unsafe_path());
+        }
         let root = fs::OpenOptions::new()
             .access_mode(0x20 | 0x80)
             .share_mode(7)
             .custom_flags(0x0200_0000 | OPEN_REPARSE)
             .open(directory)?;
+        check_local_volume(&root)?;
         let mut pins = vec![pin_directory(root)?];
         for part in path.components() {
             if let Component::Normal(name) = part {
@@ -408,6 +435,14 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(windows)]
+    #[test]
+    fn log_drive_must_be_local() {
+        for kind in 0..=6 {
+            assert_eq!(platform::local_drive_type(kind), matches!(kind, 2 | 3 | 6));
+        }
+    }
 
     #[test]
     fn private_logs_append_and_reject_another_link() {
