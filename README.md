@@ -37,6 +37,8 @@ HTTP diagnostics record the method, status and byte counts. When specifying a de
 
 Each response body is limited to 64 MiB. JSON responses support up to 64 levels of nesting and 65,536 values in total, counting each array and object as a value. Retrieve larger script results in batches.
 
+On Windows the driver inherits only its standard streams. If the embedding application launches other children concurrently, give those launches an explicit handle list too. A launch that inherits all handles can pick up a temporary standard stream during driver startup.
+
 On Windows, executable names use `.exe`. On Linux, they do not.
 
 ## Build

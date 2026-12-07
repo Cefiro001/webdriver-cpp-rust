@@ -11,12 +11,17 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use windows_child::Child;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod log_file;
+#[cfg(windows)]
+mod windows_child;
 
 pub type Result<T> = std::result::Result<T, WebDriverError>;
 
@@ -820,21 +825,23 @@ impl DriverService {
         }
         args.extend(self.options.arguments.iter().cloned());
 
-        let mut command = Command::new(&executable);
-        command.args(&args);
-
-        if let Some(log_path) = &self.options.log_path {
-            let log = log_file::open(log_path)?;
-            let log2 = log.try_clone()?;
-            command.stdout(Stdio::from(log));
-            command.stderr(Stdio::from(log2));
-        } else {
-            command.stdout(Stdio::null());
-            command.stderr(Stdio::null());
-        }
-
+        let log = self.options.log_path.as_deref().map(log_file::open).transpose()?;
         self.logger.log("Starting WebDriver service.");
-        let child = command.spawn().map_err(|error| {
+        #[cfg(windows)]
+        let result = windows_child::spawn(&executable, &args, log);
+        #[cfg(not(windows))]
+        let result = {
+            let mut command = Command::new(&executable);
+            command.args(&args);
+            if let Some(log) = log {
+                command.stderr(Stdio::from(log.try_clone()?));
+                command.stdout(Stdio::from(log));
+            } else {
+                command.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+            command.spawn()
+        };
+        let child = result.map_err(|error| {
             WebDriverError::new(format!(
                 "Failed to start WebDriver service '{}': {error}",
                 executable.display()

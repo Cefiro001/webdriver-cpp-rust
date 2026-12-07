@@ -36,6 +36,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -757,7 +758,13 @@ bool socket_would_block(int error) { return error == EAGAIN || error == EWOULDBL
 
 class HttpSocket {
 public:
-    HttpSocket() : handle_(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP))
+    HttpSocket()
+#ifdef _WIN32
+        : handle_(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT))
+#else
+        : handle_(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP))
+#endif
     {
         if (handle_ == invalid_socket) {
             throw_socket_error("socket", socket_error());
@@ -1100,44 +1107,16 @@ private:
     std::optional<DriverPeer> expected_peer_;
 };
 
+std::uint16_t reserve_free_port()
+{
 #ifdef _WIN32
-std::uint16_t reserve_free_port()
-{
     WinsockRuntime wsa;
-    const auto sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == INVALID_SOCKET) {
-        throw std::runtime_error("socket failed: " + std::to_string(WSAGetLastError()));
-    }
-
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = 0;
-
-    if (bind(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
-        const auto error = WSAGetLastError();
-        closesocket(sock);
-        throw std::runtime_error("bind failed: " + std::to_string(error));
-    }
-
-    int length = sizeof(address);
-    if (getsockname(sock, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR) {
-        const auto error = WSAGetLastError();
-        closesocket(sock);
-        throw std::runtime_error("getsockname failed: " + std::to_string(error));
-    }
-
-    const auto port = ntohs(address.sin_port);
-    closesocket(sock);
-    return port;
-}
-#else
-std::uint16_t reserve_free_port()
-{
+#endif
     HttpSocket socket_handle;
-
+#ifndef _WIN32
     int reuse = 1;
     setsockopt(socket_handle.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -1145,17 +1124,16 @@ std::uint16_t reserve_free_port()
     address.sin_port = 0;
 
     if (bind(socket_handle.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        throw std::runtime_error("bind failed: " + posix_error_message(errno));
+        throw_socket_error("bind", socket_error());
     }
 
-    socklen_t length = sizeof(address);
+    SocketLength length = sizeof(address);
     if (getsockname(socket_handle.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-        throw std::runtime_error("getsockname failed: " + posix_error_message(errno));
+        throw_socket_error("getsockname", socket_error());
     }
 
     return ntohs(address.sin_port);
 }
-#endif
 
 std::string driver_file_name(Browser browser)
 {
@@ -1378,73 +1356,50 @@ public:
             command_line += quote_argument(argument);
         }
 
-        SECURITY_ATTRIBUTES security_attributes{};
-        security_attributes.nLength = sizeof(security_attributes);
-        security_attributes.bInheritHandle = TRUE;
+        detail::LogFile input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        auto output = options_.log_path.empty()
+            ? detail::LogFile(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
+            : detail::open_log(options_.log_path);
+        if (input.get() == INVALID_HANDLE_VALUE || output.get() == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("Cannot prepare driver standard I/O.");
 
-        input_handle_ = CreateFileW(
-            L"NUL",
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &security_attributes,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (input_handle_ == INVALID_HANDLE_VALUE) {
-            throw std::runtime_error("Failed to open NUL for driver input: " + win32_error_message(GetLastError()));
-        }
-
-        if (!options_.log_path.empty()) {
-            auto file = detail::open_log(options_.log_path);
-            if (!SetHandleInformation(file.get(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
-                throw std::runtime_error("Cannot redirect driver output to its log.");
-            }
-            log_handle_ = file.release();
-        } else {
-            log_handle_ = CreateFileW(
-                L"NUL",
-                GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &security_attributes,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (log_handle_ == INVALID_HANDLE_VALUE) {
-                throw std::runtime_error("Failed to open NUL for driver output: " + win32_error_message(GetLastError()));
-            }
-        }
-
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        startup.dwFlags |= STARTF_USESTDHANDLES;
-        startup.hStdOutput = log_handle_;
-        startup.hStdError = log_handle_;
-        startup.hStdInput = input_handle_;
-
-        std::vector<wchar_t> mutable_command(command_line.begin(), command_line.end());
-        mutable_command.push_back(L'\0');
-
+        SIZE_T size{};
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        if (!size) throw std::runtime_error("Cannot size the driver startup attributes.");
+        std::vector<std::byte> storage(size);
+        const auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (!InitializeProcThreadAttributeList(list, 1, 0, &size))
+            throw std::runtime_error("Cannot initialize the driver startup attributes.");
+        std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>,
+            decltype(&DeleteProcThreadAttributeList)> attributes(list, DeleteProcThreadAttributeList);
+        std::array<HANDLE, 2> handles{input.get(), output.get()};
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = input.get();
+        startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = output.get();
+        startup.lpAttributeList = list;
         logger_.log("Starting WebDriver service.");
-        if (!CreateProcessW(
-                executable_.c_str(),
-                mutable_command.data(),
-                nullptr,
-                nullptr,
-                TRUE,
-                CREATE_NO_WINDOW,
-                nullptr,
-                nullptr,
-                &startup,
-                &process_info_)) {
-            throw std::runtime_error("CreateProcessW failed: " + win32_error_message(GetLastError()));
+        // These two local handles close on return, including failed launches.
+        for (HANDLE handle : handles) {
+            if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+                throw std::runtime_error("Cannot redirect driver standard I/O.");
         }
+        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(),
+                sizeof(handles), nullptr, nullptr))
+            throw std::runtime_error("Cannot restrict driver handle inheritance.");
+        if (!CreateProcessW(executable_.c_str(), command_line.data(), nullptr, nullptr, TRUE,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                &startup.StartupInfo, &process_info_))
+            throw std::runtime_error("CreateProcessW failed: " + win32_error_message(GetLastError()));
         started_ = true;
     }
 
     void stop() noexcept
     {
         if (!started_) {
-            close_log_handle();
             return;
         }
 
@@ -1465,7 +1420,6 @@ public:
             CloseHandle(process_info_.hProcess);
             process_info_.hProcess = nullptr;
         }
-        close_log_handle();
         started_ = false;
     }
 
@@ -1477,18 +1431,6 @@ public:
     std::uint32_t process_id() const noexcept { return process_info_.dwProcessId; }
 
 private:
-    void close_log_handle() noexcept
-    {
-        if (log_handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(log_handle_);
-            log_handle_ = INVALID_HANDLE_VALUE;
-        }
-        if (input_handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(input_handle_);
-            input_handle_ = INVALID_HANDLE_VALUE;
-        }
-    }
-
     ServiceOptions options_;
     Browser browser_ = Browser::Firefox;
     bool keep_alive_ = false;
@@ -1496,8 +1438,6 @@ private:
     fs::path executable_;
     std::uint16_t port_ = 0;
     PROCESS_INFORMATION process_info_{};
-    HANDLE log_handle_ = INVALID_HANDLE_VALUE;
-    HANDLE input_handle_ = INVALID_HANDLE_VALUE;
     bool started_ = false;
 };
 #else
