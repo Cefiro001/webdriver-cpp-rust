@@ -524,9 +524,11 @@ impl Inner {
 
     fn create_session(&mut self) -> Result<()> {
         let payload = make_new_session_payload(&self.config.browser);
-        let response = self.command("POST", "/session", Some(payload))?;
+        let response = self.request_json("POST", "/session", Some(payload))?;
         let session_id = json_string_at(&response, &["value", "sessionId"])
+            .filter(|id| !id.is_empty())
             .or_else(|| json_string_at(&response, &["sessionId"]))
+            .filter(|id| !id.is_empty())
             .ok_or_else(|| {
                 WebDriverError::new("New session response did not contain sessionId.")
             })?;
@@ -670,23 +672,25 @@ impl Inner {
     }
 
     fn quit(&mut self) -> Result<()> {
-        if !self.session_active {
+        if self.session_id.is_empty() {
             return Ok(());
         }
+        // Stop normal operations immediately; retain the ID for cleanup retries.
+        self.session_active = false;
         let path = self.session_path("");
-        match self.command("DELETE", &path, None) {
-            Ok(_) => {
-                self.session_active = false;
-                Ok(())
-            }
-            Err(error) => {
-                self.session_active = false;
-                Err(error)
-            }
-        }
+        self.request_json("DELETE", &path, None)?;
+        self.session_id.clear();
+        Ok(())
     }
 
     fn command(&mut self, method: &str, path: &str, payload: Option<Json>) -> Result<Json> {
+        if !self.session_active {
+            return Err(WebDriverError::new("WebDriver session is not active."));
+        }
+        self.request_json(method, path, payload)
+    }
+
+    fn request_json(&mut self, method: &str, path: &str, payload: Option<Json>) -> Result<Json> {
         let body = payload.map(|json| json.dump()).unwrap_or_default();
         let response = self.http.request(method, path, &body, None)?;
         let parsed = if response.body.is_empty() {
@@ -703,6 +707,13 @@ impl Inner {
             })?
         };
 
+        if method == "DELETE"
+            && response.status == 404
+            && parsed.get("value").and_then(|v| v.get("error")).and_then(Json::as_str)
+                == Some("invalid session id")
+        {
+            return Ok(parsed);
+        }
         if !(200..300).contains(&response.status) {
             return Err(WebDriverError::protocol(
                 webdriver_error_message(&parsed, response.status, method, path),

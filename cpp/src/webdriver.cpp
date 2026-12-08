@@ -14,6 +14,8 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/syscall.h>
+#include <sched.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,6 +27,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include "log_file.hpp"
@@ -1479,16 +1482,12 @@ public:
         }
         argv.push_back(nullptr);
 
-        logger_.log("Starting WebDriver service.");
-        pid_ = fork();
-        if (pid_ < 0) {
-            throw std::runtime_error("fork failed: " + posix_error_message(errno));
-        }
-
-        if (pid_ == 0) {
+        struct ChildArgs { char** argv; int output; } child_args{argv.data(), output.get()};
+        auto exec_driver = [](void* raw) -> int {
+            const auto& child = *static_cast<const ChildArgs*>(raw);
             // The host may have closed one or more standard descriptors.
-            const int log_fd = output.get() > STDERR_FILENO
-                ? output.get() : fcntl(output.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            const int log_fd = child.output > STDERR_FILENO
+                ? child.output : fcntl(child.output, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
             const int input_fd = open("/dev/null", O_RDONLY);
             if (log_fd < 0 || input_fd < 0 || dup2(input_fd, STDIN_FILENO) < 0 ||
                 dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0) {
@@ -1497,10 +1496,25 @@ public:
             if (input_fd > STDERR_FILENO) {
                 close(input_fd);
             }
-            execv(argv[0], argv.data());
+            execv(child.argv[0], child.argv);
             _exit(127);
-        }
-
+        };
+        // CLONE_PIDFD returns the child identity in the same operation that
+        // creates it. The child has its own address space and only redirects I/O and execs.
+        std::vector<std::max_align_t> child_stack(128 * 1024 / sizeof(std::max_align_t));
+        // Reject unsupported kernels or seccomp profiles before creating a child.
+        detail::LogFile self_pidfd(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
+        siginfo_t probe{};
+        if (self_pidfd.get() < 0 || syscall(SYS_pidfd_send_signal, self_pidfd.get(), 0, nullptr, 0) < 0 ||
+            waitid(P_PIDFD, static_cast<id_t>(self_pidfd.get()), &probe, WEXITED | WNOHANG) != -1 ||
+            errno != ECHILD)
+            throw std::runtime_error("Driver auto-start requires Linux pidfd signaling and wait support.");
+        int fd = -1;
+        logger_.log("Starting WebDriver service.");
+        pid_ = clone(exec_driver, child_stack.data() + child_stack.size(),
+                     CLONE_PIDFD | SIGCHLD, &child_args, &fd);
+        if (pid_ < 0) throw std::runtime_error("Cannot start driver with pidfd: " + posix_error_message(errno));
+        process_fd_.emplace(fd);
         started_ = true;
     }
 
@@ -1510,25 +1524,23 @@ public:
             return;
         }
 
-        if (pid_ > 0) {
-            int status = 0;
-            if (waitpid(pid_, &status, WNOHANG) == 0 && !keep_alive_) {
-                kill(pid_, SIGTERM);
-                const auto deadline = std::chrono::steady_clock::now() + kDriverShutdownGracePeriod;
-                while (std::chrono::steady_clock::now() < deadline) {
-                    if (waitpid(pid_, &status, WNOHANG) == pid_) {
-                        pid_ = -1;
-                        break;
-                    }
-                    std::this_thread::sleep_for(50ms);
-                }
-                if (pid_ > 0) {
-                    kill(pid_, SIGKILL);
-                    waitpid(pid_, &status, 0);
-                }
-            }
+        const int fd = process_fd_->get();
+        int wait_flags = WEXITED | WNOHANG;
+        if (!keep_alive_ && syscall(SYS_pidfd_send_signal, fd, SIGTERM, nullptr, 0) == 0) {
+            pollfd process{fd, POLLIN, 0};
+            const auto deadline = std::chrono::steady_clock::now() + kDriverShutdownGracePeriod;
+            int ready;
+            do {
+                const auto remaining = deadline - std::chrono::steady_clock::now();
+                const auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+                ready = poll(&process, 1, static_cast<int>((std::max)(0LL, static_cast<long long>(ms))));
+            } while (ready < 0 && errno == EINTR && std::chrono::steady_clock::now() < deadline);
+            if (ready > 0 || syscall(SYS_pidfd_send_signal, fd, SIGKILL, nullptr, 0) == 0)
+                wait_flags = WEXITED;
         }
-
+        siginfo_t status{};
+        while (waitid(P_PIDFD, static_cast<id_t>(fd), &status, wait_flags) < 0 && errno == EINTR) {}
+        process_fd_.reset();
         pid_ = -1;
         started_ = false;
     }
@@ -1548,6 +1560,7 @@ private:
     fs::path executable_;
     std::uint16_t port_ = 0;
     pid_t pid_ = -1;
+    std::optional<detail::LogFile> process_fd_;
     bool started_ = false;
 };
 #endif
@@ -1866,16 +1879,13 @@ public:
 
     void quit()
     {
-        if (!session_active_) {
+        if (session_id_.empty()) {
             return;
         }
-        try {
-            command("DELETE", session_path(""));
-        } catch (...) {
-            session_active_ = false;
-            throw;
-        }
+        // Keep the ID until the driver confirms deletion; ordinary operations stop now.
         session_active_ = false;
+        command("DELETE", session_path(""));
+        session_id_.clear();
     }
 
     bool active() const noexcept
@@ -1940,6 +1950,10 @@ private:
                 response.body);
         }
 
+        if (method == "DELETE" && response.status == 404 &&
+            json_string_at(parsed, {"value", "error"}) == "invalid session id") {
+            return parsed;
+        }
         if (response.status < 200 || response.status >= 300) {
             throw WebDriverError(
                 webdriver_error_message(parsed, response.status, method, path),
@@ -2003,14 +2017,20 @@ WebDriver WebDriver::edge(bool headless)
     return WebDriver(std::move(config));
 }
 
-void WebDriver::get(std::string_view url) { impl_->get(url); }
-std::string WebDriver::current_url() { return impl_->current_url(); }
-std::string WebDriver::title() { return impl_->title(); }
-WebElement WebDriver::find_element(const By& by) { return impl_->find_element(impl_, by); }
-std::vector<WebElement> WebDriver::find_elements(const By& by) { return impl_->find_elements(impl_, by); }
-std::vector<std::string> WebDriver::execute_script_strings(std::string_view script) { return impl_->execute_script_strings(script); }
-void WebDriver::set_implicit_wait(std::chrono::milliseconds timeout) { impl_->set_implicit_wait(timeout); }
-void WebDriver::quit() { impl_->quit(); }
+WebDriver::Impl& WebDriver::session() const
+{
+    if (!active()) throw std::logic_error("WebDriver session is not active.");
+    return *impl_;
+}
+
+void WebDriver::get(std::string_view url) { session().get(url); }
+std::string WebDriver::current_url() { return session().current_url(); }
+std::string WebDriver::title() { return session().title(); }
+WebElement WebDriver::find_element(const By& by) { return session().find_element(impl_, by); }
+std::vector<WebElement> WebDriver::find_elements(const By& by) { return session().find_elements(impl_, by); }
+std::vector<std::string> WebDriver::execute_script_strings(std::string_view script) { return session().execute_script_strings(script); }
+void WebDriver::set_implicit_wait(std::chrono::milliseconds timeout) { session().set_implicit_wait(timeout); }
+void WebDriver::quit() { if (impl_) impl_->quit(); }
 bool WebDriver::active() const noexcept { return impl_ != nullptr && impl_->active(); }
 WebElement::WebElement(std::weak_ptr<WebDriver::Impl> driver, std::string element_id)
     : driver_(std::move(driver)), id_(std::move(element_id))

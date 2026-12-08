@@ -127,6 +127,7 @@ private:
     friend class WebElement;
 
     class Impl;
+    Impl& session() const;
     std::shared_ptr<Impl> impl_;
 };
 

@@ -39,6 +39,10 @@ Each response body is limited to 64 MiB. JSON responses support up to 64 levels 
 
 On Windows the driver inherits only its standard streams. If the embedding application launches other children concurrently, give those launches an explicit handle list too. A launch that inherits all handles can pick up a temporary standard stream during driver startup.
 
+C++ auto-start on Linux requires Linux 5.4 or later with pidfd support for identifying, signaling and reaping the child. Other processes with access to the driver's loopback port can connect to it. Where users cross trust boundaries, run each client and driver together in a dedicated VM or isolated network namespace.
+
+Both bindings reject ordinary commands once session shutdown starts. If a transport failure leaves deletion unconfirmed, call `quit()` again on the same driver to retry.
+
 On Windows, executable names use `.exe`. On Linux, they do not.
 
 ## Build
