@@ -29,9 +29,7 @@
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. دليل العمل الحالي
-4. `./drivers`
-5. `PATH`
+3. الأدلة ذات المسارات المطلقة في `PATH`
 
 في Windows تستخدم أسماء الملفات اللاحقة `.exe`. في Linux لا تستخدم هذه اللاحقة.
 

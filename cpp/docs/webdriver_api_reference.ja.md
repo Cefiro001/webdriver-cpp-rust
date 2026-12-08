@@ -148,7 +148,7 @@ struct DebugOptions {
 ```
 
 - `enabled`: デバッグログを有効化
-- `dump_http`: WebDriver HTTP通信をログ出力
+- `dump_http`: HTTPメソッド、ステータス、本文のバイト数のみを記録する。
 - `keep_driver_alive`: 終了時にWebDriverプロセスを残す
 - `log_path`: HTTPログ出力先
 
@@ -266,6 +266,4 @@ bool active() const noexcept;
    - Firefox: `GECKODRIVER`、`WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`、`WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`、`WEBDRIVER_EDGE_DRIVER`
-3. カレントディレクトリ
-4. `./drivers`
-5. `PATH`
+3. `PATH` 内の絶対パスのディレクトリ

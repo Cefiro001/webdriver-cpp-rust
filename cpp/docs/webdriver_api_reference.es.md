@@ -148,7 +148,7 @@ struct DebugOptions {
 ```
 
 - `enabled`: activa el registro de depuración
-- `dump_http`: registra las peticiones y respuestas HTTP de WebDriver
+- `dump_http`: Registra solo el método HTTP, el estado y el tamaño de los cuerpos.
 - `keep_driver_alive`: conserva el proceso WebDriver al finalizar
 - `log_path`: ruta del registro HTTP
 
@@ -266,6 +266,4 @@ Se busca en este orden:
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. Directorio actual
-4. `./drivers`
-5. `PATH`
+3. Directorios con rutas absolutas en `PATH`

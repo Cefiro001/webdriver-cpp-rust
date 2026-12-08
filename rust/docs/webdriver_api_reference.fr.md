@@ -86,7 +86,7 @@ Stratégie de recherche d'éléments: `Id`, `Name`, `CssSelector`, `XPath`, `Lin
 | Champ | Défaut | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Active les journaux de débogage. |
-| `dump_http` | `false` | Journalise les requêtes et réponses HTTP WebDriver. |
+| `dump_http` | `false` | Journalise uniquement la méthode HTTP, le statut et la taille des corps de message. |
 | `keep_driver_alive` | `false` | N'arrête pas de force le processus du pilote à la fermeture. |
 | `log_path` | `None` | Chemin du journal HTTP. Utilise `webdriver-http.log` si vide. |
 
@@ -142,6 +142,6 @@ Gère une session de navigateur. `WebDriver` est clonable; les clones partagent 
 
 ## Recherche du pilote
 
-Ordre de recherche: `ServiceOptions::driver_executable`, variables d'environnement, répertoire courant, `./drivers`, puis `PATH`.
+Ordre de recherche : `ServiceOptions::driver_executable`, variables d’environnement, puis répertoires de `PATH` désignés par un chemin absolu.
 
 Variables: Firefox utilise `GECKODRIVER` / `WEBDRIVER_FIREFOX_DRIVER`, Chrome utilise `CHROMEDRIVER` / `WEBDRIVER_CHROME_DRIVER`, Edge utilise `MSEDGEDRIVER` / `WEBDRIVER_EDGE_DRIVER`.

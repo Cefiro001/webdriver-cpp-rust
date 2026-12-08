@@ -237,6 +237,4 @@ Se busca en este orden:
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. Directorio actual
-4. `./drivers`
-5. `PATH`
+3. Directorios con rutas absolutas en `PATH`

@@ -33,6 +33,9 @@ if(WIN32)
     target_link_libraries(cppwebdriver
         PUBLIC
             Ws2_32
+            Iphlpapi
+            Advapi32
+            ntdll
     )
 else()
     find_package(Threads REQUIRED)
@@ -60,5 +63,14 @@ if(CPPWEBDRIVER_BUILD_EXAMPLES)
                 _UNICODE
                 NOMINMAX
         )
+    endif()
+endif()
+
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(webdriver_log_file_test tests/log_file_test.cpp)
+        target_link_libraries(webdriver_log_file_test PRIVATE cppwebdriver::cppwebdriver)
+        add_test(NAME webdriver_log_file COMMAND webdriver_log_file_test)
     endif()
 endif()

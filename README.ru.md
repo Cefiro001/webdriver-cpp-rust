@@ -29,9 +29,7 @@
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. Текущий рабочий каталог
-4. `./drivers`
-5. `PATH`
+3. Каталоги из `PATH`, заданные абсолютными путями
 
 В Windows используются имена с `.exe`. В Linux расширение не используется.
 

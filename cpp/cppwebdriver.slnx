@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Solution>
+	<Configurations>
+		<BuildType Name="Debug"/>
+		<BuildType Name="Release"/>
+		<Platform Name="x64"/>
+	</Configurations>
+	<Project Path="cppwebdriver.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="3cc32847-3442-3ce2-9405-4961e3f95266"/>
+	<Project Path="webdriver_basic_sample.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="fe4b1721-0fd1-3efb-ba8c-0730c25c4501" DefaultStartup="true">
+		<BuildDependency Project="cppwebdriver.vcxproj"/>
+	</Project>
+</Solution>

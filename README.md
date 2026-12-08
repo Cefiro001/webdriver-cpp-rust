@@ -29,9 +29,19 @@ Driver executables are searched in this order:
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. Current working directory
-4. `./drivers`
-5. `PATH`
+3. Absolute directories in `PATH`
+
+To use a driver stored alongside the project, set `service.driver_executable` to its exact path. Auto-start verifies that the connected loopback socket belongs to the child before sending each request. Linux requires access to the child's descriptors through procfs. With auto-start disabled, the caller selects and trusts the existing service.
+
+HTTP diagnostics record the method, status and byte counts. When specifying a debug or service log, use a private directory and a regular file owned by the running account. Existing logs with broad permissions, linked paths and Windows network or device paths are rejected. On Windows use an ordinary local drive path. Choose a new filename when migrating a legacy log with broader access.
+
+Each response body is limited to 64 MiB. JSON responses support up to 64 levels of nesting and 65,536 values in total, counting each array and object as a value. Retrieve larger script results in batches.
+
+On Windows the driver inherits only its standard streams. If the embedding application launches other children concurrently, give those launches an explicit handle list too. A launch that inherits all handles can pick up a temporary standard stream during driver startup.
+
+C++ auto-start on Linux requires Linux 5.4 or later with pidfd support for identifying, signaling and reaping the child. Other processes with access to the driver's loopback port can connect to it. Where users cross trust boundaries, run each client and driver together in a dedicated VM or isolated network namespace.
+
+Both bindings reject ordinary commands once session shutdown starts. If a transport failure leaves deletion unconfirmed, call `quit()` again on the same driver to retry.
 
 On Windows, executable names use `.exe`. On Linux, they do not.
 

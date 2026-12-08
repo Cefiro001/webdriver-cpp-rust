@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | الحقل | الافتراضي | الوصف |
 | --- | --- | --- |
 | `enabled` | `false` | تفعيل سجلات التصحيح. |
-| `dump_http` | `false` | تسجيل طلبات واستجابات WebDriver HTTP. |
+| `dump_http` | `false` | يسجل طريقة HTTP ورمز الحالة وأحجام أجسام الرسائل فقط. |
 | `keep_driver_alive` | `false` | عدم إنهاء عملية برنامج التشغيل بالقوة عند الإغلاق. |
 | `log_path` | `None` | مسار سجل HTTP. عند الفراغ يستخدم `webdriver-http.log`. |
 
@@ -142,6 +142,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## البحث عن برنامج التشغيل
 
-ترتيب البحث: `ServiceOptions::driver_executable`، متغيرات البيئة، دليل العمل الحالي، `./drivers`، ثم `PATH`.
+ترتيب البحث: `ServiceOptions::driver_executable`، ثم متغيرات البيئة، ثم الأدلة ذات المسارات المطلقة في `PATH`.
 
 المتغيرات: Firefox يستخدم `GECKODRIVER` / `WEBDRIVER_FIREFOX_DRIVER`، وChrome يستخدم `CHROMEDRIVER` / `WEBDRIVER_CHROME_DRIVER`، وEdge يستخدم `MSEDGEDRIVER` / `WEBDRIVER_EDGE_DRIVER`.

@@ -237,6 +237,4 @@ pub fn active(&self) -> bool
    - Firefox: `GECKODRIVER`、`WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`、`WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`、`WEBDRIVER_EDGE_DRIVER`
-3. カレントディレクトリ
-4. `./drivers`
-5. `PATH`
+3. `PATH` 内の絶対パスのディレクトリ

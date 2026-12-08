@@ -166,7 +166,7 @@ struct DebugOptions {
 | Field | Default | Description |
 | --- | --- | --- |
 | `enabled` | `false` | Enables debug logging. |
-| `dump_http` | `false` | Logs WebDriver HTTP requests and responses. |
+| `dump_http` | `false` | Logs the HTTP method, status and body sizes only. |
 | `keep_driver_alive` | `false` | Avoids forcing the driver process to stop on shutdown. |
 | `log_path` | empty | HTTP log path. Uses `webdriver-http.log` when empty. |
 
@@ -251,9 +251,7 @@ Driver executables are searched in this order:
    - Firefox: `GECKODRIVER`, `WEBDRIVER_FIREFOX_DRIVER`
    - Chrome: `CHROMEDRIVER`, `WEBDRIVER_CHROME_DRIVER`
    - Edge: `MSEDGEDRIVER`, `WEBDRIVER_EDGE_DRIVER`
-3. Current working directory
-4. `./drivers`
-5. `PATH`
+3. Absolute directories in `PATH`
 
 ## Error Handling
 

@@ -1,21 +1,34 @@
+mod driver_peer;
+
+#[cfg(test)]
+mod protocol_tests;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use windows_child::Child;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod log_file;
+#[cfg(windows)]
+mod windows_child;
 
 pub type Result<T> = std::result::Result<T, WebDriverError>;
 
 const W3C_ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
-const MAX_HTTP_RESPONSE_BYTES: usize = MAX_HTTP_BODY_BYTES + 1024 * 1024;
+const MAX_HTTP_METADATA_BYTES: usize = 1024 * 1024;
+const MAX_HTTP_LINE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Browser {
@@ -469,6 +482,10 @@ impl Inner {
             port,
             config.http_timeout,
             logger.clone(),
+            service.as_ref()
+                .and_then(|s| s.child.as_ref())
+                .map(|child| driver_peer::DriverPeer::new(child.id()))
+                .transpose()?,
         );
         let mut inner = Self {
             config,
@@ -484,18 +501,21 @@ impl Inner {
     }
 
     fn wait_until_ready(&mut self) -> Result<()> {
-        let deadline = Instant::now() + self.config.service.startup_timeout;
+        let deadline = http_deadline(self.config.service.startup_timeout)?;
         let mut last_error = String::new();
         while Instant::now() < deadline {
-            match self.http.request("GET", "/status", "") {
-                Ok(response) if response.status >= 200 && response.status < 500 => {
+            match self.http.request("GET", "/status", "", Some(deadline)) {
+                Ok(response) if response.status == 200 && response.is_ready() => {
+                    time_remaining(deadline)?;
                     self.logger.log("WebDriver service is ready.");
                     return Ok(());
                 }
                 Ok(response) => last_error = format!("HTTP status {}", response.status),
                 Err(error) => last_error = error.to_string(),
             }
-            thread::sleep(Duration::from_millis(200));
+            thread::sleep(
+                Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
         Err(WebDriverError::new(format!(
             "Timed out waiting for WebDriver service. Last error: {last_error}"
@@ -504,16 +524,17 @@ impl Inner {
 
     fn create_session(&mut self) -> Result<()> {
         let payload = make_new_session_payload(&self.config.browser);
-        let response = self.command("POST", "/session", Some(payload))?;
+        let response = self.request_json("POST", "/session", Some(payload))?;
         let session_id = json_string_at(&response, &["value", "sessionId"])
+            .filter(|id| !id.is_empty())
             .or_else(|| json_string_at(&response, &["sessionId"]))
+            .filter(|id| !id.is_empty())
             .ok_or_else(|| {
                 WebDriverError::new("New session response did not contain sessionId.")
             })?;
         self.session_id = session_id;
         self.session_active = true;
-        self.logger
-            .log(&format!("Created WebDriver session: {}", self.session_id));
+        self.logger.log("Created WebDriver session.");
         Ok(())
     }
 
@@ -537,7 +558,7 @@ impl Inner {
     }
 
     fn find_element(&mut self, by: &By) -> Result<String> {
-        let (using, value) = protocol_locator(by);
+        let (using, value) = protocol_locator(by)?;
         let response = self.command(
             "POST",
             &self.session_path("/element"),
@@ -553,7 +574,7 @@ impl Inner {
     }
 
     fn find_elements(&mut self, by: &By) -> Result<Vec<String>> {
-        let (using, value) = protocol_locator(by);
+        let (using, value) = protocol_locator(by)?;
         let response = self.command(
             "POST",
             &self.session_path("/elements"),
@@ -651,25 +672,27 @@ impl Inner {
     }
 
     fn quit(&mut self) -> Result<()> {
-        if !self.session_active {
+        if self.session_id.is_empty() {
             return Ok(());
         }
+        // Stop normal operations immediately; retain the ID for cleanup retries.
+        self.session_active = false;
         let path = self.session_path("");
-        match self.command("DELETE", &path, None) {
-            Ok(_) => {
-                self.session_active = false;
-                Ok(())
-            }
-            Err(error) => {
-                self.session_active = false;
-                Err(error)
-            }
-        }
+        self.request_json("DELETE", &path, None)?;
+        self.session_id.clear();
+        Ok(())
     }
 
     fn command(&mut self, method: &str, path: &str, payload: Option<Json>) -> Result<Json> {
+        if !self.session_active {
+            return Err(WebDriverError::new("WebDriver session is not active."));
+        }
+        self.request_json(method, path, payload)
+    }
+
+    fn request_json(&mut self, method: &str, path: &str, payload: Option<Json>) -> Result<Json> {
         let body = payload.map(|json| json.dump()).unwrap_or_default();
-        let response = self.http.request(method, path, &body)?;
+        let response = self.http.request(method, path, &body, None)?;
         let parsed = if response.body.is_empty() {
             Json::Null
         } else {
@@ -684,6 +707,13 @@ impl Inner {
             })?
         };
 
+        if method == "DELETE"
+            && response.status == 404
+            && parsed.get("value").and_then(|v| v.get("error")).and_then(Json::as_str)
+                == Some("invalid session id")
+        {
+            return Ok(parsed);
+        }
         if !(200..300).contains(&response.status) {
             return Err(WebDriverError::protocol(
                 webdriver_error_message(&parsed, response.status, method, path),
@@ -727,47 +757,39 @@ fn lock_inner(inner: &Arc<Mutex<Inner>>) -> Result<std::sync::MutexGuard<'_, Inn
 
 #[derive(Debug, Clone)]
 struct Logger {
-    options: DebugOptions,
+    file: Option<Arc<Mutex<File>>>,
+    dump_http: bool,
 }
 
 impl Logger {
     fn new(options: &DebugOptions) -> Result<Self> {
-        if options.enabled {
-            let path = options
-                .log_path
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("webdriver-http.log"));
-            if let Some(parent) = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        let file = if options.enabled {
+            let path = options.log_path.as_deref().unwrap_or_else(|| Path::new("webdriver-http.log"));
+            Some(Arc::new(Mutex::new(log_file::open(path)?)))
+        } else {
+            None
+        };
         Ok(Self {
-            options: options.clone(),
+            file,
+            dump_http: options.enabled && options.dump_http,
         })
     }
 
     fn log(&self, message: &str) {
-        if !self.options.enabled {
-            return;
-        }
-        let path = self
-            .options
-            .log_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("webdriver-http.log"));
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        if let Some(file) = &self.file && let Ok(mut file) = file.lock() {
             let _ = writeln!(file, "[{}] {}", now_for_log(), message);
-        } else {
-            eprintln!("[{}] {}", now_for_log(), message);
         }
     }
 
-    fn http(&self, message: &str) {
-        if self.options.dump_http {
-            self.log(message);
+    fn http_request(&self, method: &str, bytes: usize) {
+        if self.dump_http {
+            self.log(&format!("HTTP -> {method} ({bytes} body bytes)"));
+        }
+    }
+
+    fn http_response(&self, status: u16, bytes: usize) {
+        if self.dump_http {
+            self.log(&format!("HTTP <- {status} ({bytes} body bytes)"));
         }
     }
 }
@@ -797,7 +819,10 @@ impl DriverService {
     fn start(&mut self) -> Result<()> {
         let executable =
             resolve_driver_executable(self.browser, self.options.driver_executable.as_deref())?;
-        self.port = self.options.port.unwrap_or(reserve_free_port()?);
+        self.port = match self.options.port {
+            None | Some(0) => reserve_free_port()?,
+            Some(port) => port,
+        };
 
         let mut args = Vec::new();
         match self.browser {
@@ -811,34 +836,23 @@ impl DriverService {
         }
         args.extend(self.options.arguments.iter().cloned());
 
-        let mut command = Command::new(&executable);
-        command.args(&args);
-
-        if let Some(log_path) = &self.options.log_path {
-            if let Some(parent) = log_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-            {
-                fs::create_dir_all(parent)?;
+        let log = self.options.log_path.as_deref().map(log_file::open).transpose()?;
+        self.logger.log("Starting WebDriver service.");
+        #[cfg(windows)]
+        let result = windows_child::spawn(&executable, &args, log);
+        #[cfg(not(windows))]
+        let result = {
+            let mut command = Command::new(&executable);
+            command.args(&args);
+            if let Some(log) = log {
+                command.stderr(Stdio::from(log.try_clone()?));
+                command.stdout(Stdio::from(log));
+            } else {
+                command.stdout(Stdio::null()).stderr(Stdio::null());
             }
-            let log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_path)?;
-            let log2 = log.try_clone()?;
-            command.stdout(Stdio::from(log));
-            command.stderr(Stdio::from(log2));
-        } else {
-            command.stdout(Stdio::null());
-            command.stderr(Stdio::null());
-        }
-
-        self.logger.log(&format!(
-            "Starting WebDriver service: {} {}",
-            executable.display(),
-            args.join(" ")
-        ));
-        let child = command.spawn().map_err(|error| {
+            command.spawn()
+        };
+        let child = result.map_err(|error| {
             WebDriverError::new(format!(
                 "Failed to start WebDriver service '{}': {error}",
                 executable.display()
@@ -873,57 +887,110 @@ struct HttpClient {
     port: u16,
     timeout: Duration,
     logger: Logger,
+    expected_peer: Option<driver_peer::DriverPeer>,
+}
+
+fn http_deadline(timeout: Duration) -> Result<Instant> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| WebDriverError::new("HTTP timeout is out of range."))
+}
+
+fn time_remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "WebDriver HTTP request timed out.",
+        ));
+    }
+    Ok(remaining)
+}
+
+struct TimedReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for TimedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(time_remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
 }
 
 impl HttpClient {
-    fn new(host: String, port: u16, timeout: Duration, logger: Logger) -> Self {
+    fn new(
+        host: String,
+        port: u16,
+        timeout: Duration,
+        logger: Logger,
+        expected_peer: Option<driver_peer::DriverPeer>,
+    ) -> Self {
         Self {
             host,
             port,
             timeout,
             logger,
+            expected_peer,
         }
     }
 
-    fn request(&self, method: &str, path: &str, body: &str) -> Result<HttpResponse> {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        outer_deadline: Option<Instant>,
+    ) -> Result<HttpResponse> {
+        let mut deadline = http_deadline(self.timeout)?;
+        if let Some(limit) = outer_deadline {
+            deadline = deadline.min(limit);
+        }
         if body.len() > MAX_HTTP_BODY_BYTES {
             return Err(WebDriverError::new("HTTP request body is too large."));
         }
+        self.logger.http_request(method, body.len());
+        let ip: IpAddr = self
+            .host
+            .parse()
+            .map_err(|_| WebDriverError::new("Invalid WebDriver service address."))?;
+        let mut stream =
+            TcpStream::connect_timeout(&SocketAddr::new(ip, self.port), time_remaining(deadline)?)?;
+        if let Some(peer) = &self.expected_peer {
+            driver_peer::verify(&stream, peer, deadline)?;
+        }
 
-        self.logger.http(&format!(
-            "HTTP -> {method} {path}{}",
-            if body.is_empty() {
-                String::new()
-            } else {
-                format!(" {body}")
-            }
-        ));
-
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-
-        let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        let headers = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
             self.host,
             self.port,
-            body.len(),
-            body
+            body.len()
         );
-        stream.write_all(request.as_bytes())?;
-        stream.flush()?;
-
-        let raw = read_http_response(&mut stream)?;
-        let response = parse_http_response(&raw)?;
-        self.logger.http(&format!(
-            "HTTP <- {}{}",
-            response.status,
-            if response.body.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", response.body)
+        for mut bytes in [headers.as_bytes(), body.as_bytes()] {
+            while !bytes.is_empty() {
+                stream.set_write_timeout(Some(time_remaining(deadline)?))?;
+                match stream.write(bytes) {
+                    Ok(0) => {
+                        return Err(WebDriverError::new(
+                            "WebDriver connection closed during send.",
+                        ));
+                    }
+                    Ok(sent) => bytes = &bytes[sent..],
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
-        ));
+        }
+        let reader = TimedReader {
+            stream: &stream,
+            deadline,
+        };
+        let response = read_http_response(reader)?;
+        time_remaining(deadline)?;
+        self.logger
+            .http_response(response.status, response.body.len());
         Ok(response)
     }
 }
@@ -1017,6 +1084,7 @@ impl Json {
 struct JsonParser<'a> {
     input: &'a [u8],
     pos: usize,
+    values_remaining: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -1024,12 +1092,13 @@ impl<'a> JsonParser<'a> {
         Self {
             input: input.as_bytes(),
             pos: 0,
+            values_remaining: 65_536,
         }
     }
 
     fn parse(mut self) -> Result<Json> {
         self.skip_ws();
-        let value = self.parse_value()?;
+        let value = self.parse_value(0)?;
         self.skip_ws();
         if self.pos != self.input.len() {
             return Err(WebDriverError::new(format!(
@@ -1040,15 +1109,27 @@ impl<'a> JsonParser<'a> {
         Ok(value)
     }
 
-    fn parse_value(&mut self) -> Result<Json> {
+    fn require_value_slot(&self) -> Result<()> {
+        if self.values_remaining == 0 {
+            return Err(self.error("JSON response exceeds the supported value count."));
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self, depth: u32) -> Result<Json> {
+        self.require_value_slot()?;
+        self.values_remaining -= 1;
         self.skip_ws();
         let Some(ch) = self.peek() else {
             return Err(self.error("Unexpected end of JSON."));
         };
         match ch {
             b'"' => Ok(Json::String(self.parse_string()?)),
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
+            b'{' | b'[' if depth >= 64 => {
+                Err(self.error("JSON nesting exceeds the supported depth."))
+            }
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
             b'-' | b'0'..=b'9' => self.parse_number(),
             b't' => {
                 self.expect_literal("true")?;
@@ -1066,7 +1147,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<Json> {
+    fn parse_object(&mut self, depth: u32) -> Result<Json> {
         self.expect(b'{')?;
         let mut object = BTreeMap::new();
         self.skip_ws();
@@ -1074,11 +1155,12 @@ impl<'a> JsonParser<'a> {
             return Ok(Json::Object(object));
         }
         loop {
+            self.require_value_slot()?;
             self.skip_ws();
             let key = self.parse_string()?;
             self.skip_ws();
             self.expect(b':')?;
-            let value = self.parse_value()?;
+            let value = self.parse_value(depth)?;
             object.insert(key, value);
             self.skip_ws();
             if self.try_consume(b'}') {
@@ -1089,7 +1171,7 @@ impl<'a> JsonParser<'a> {
         Ok(Json::Object(object))
     }
 
-    fn parse_array(&mut self) -> Result<Json> {
+    fn parse_array(&mut self, depth: u32) -> Result<Json> {
         self.expect(b'[')?;
         let mut array = Vec::new();
         self.skip_ws();
@@ -1097,7 +1179,7 @@ impl<'a> JsonParser<'a> {
             return Ok(Json::Array(array));
         }
         loop {
-            array.push(self.parse_value()?);
+            array.push(self.parse_value(depth)?);
             self.skip_ws();
             if self.try_consume(b']') {
                 break;
@@ -1304,22 +1386,22 @@ fn make_browser_options(options: &BrowserOptions) -> Json {
     Json::Object(object)
 }
 
-fn protocol_locator(by: &By) -> (String, String) {
-    match by.strategy {
+fn protocol_locator(by: &By) -> Result<(String, String)> {
+    Ok(match by.strategy {
         LocatorStrategy::Id => (
             "css selector".to_string(),
-            format!("#{}", css_escape_identifier(&by.value)),
+            format!("[id={}]", css_string_literal(&by.value)?),
         ),
         LocatorStrategy::Name => (
             "css selector".to_string(),
-            format!("[name={}]", css_string_literal(&by.value)),
+            format!("[name={}]", css_string_literal(&by.value)?),
         ),
         LocatorStrategy::CssSelector => ("css selector".to_string(), by.value.clone()),
         LocatorStrategy::XPath => ("xpath".to_string(), by.value.clone()),
         LocatorStrategy::LinkText => ("link text".to_string(), by.value.clone()),
         LocatorStrategy::PartialLinkText => ("partial link text".to_string(), by.value.clone()),
         LocatorStrategy::TagName => ("tag name".to_string(), by.value.clone()),
-    }
+    })
 }
 
 fn element_id_from_json(value: &Json) -> Result<String> {
@@ -1348,15 +1430,39 @@ fn webdriver_error_message(body: &Json, status: u16, method: &str, path: &str) -
     format!("{method} {path} returned HTTP {status}: {message}")
 }
 
+fn is_driver_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(windows)]
+    {
+        metadata.is_file()
+            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        metadata.is_file()
+    }
+}
+
+fn explicit_driver(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    if !is_driver_file(&absolute) {
+        return Err(WebDriverError::new(format!(
+            "Invalid WebDriver executable: {}", absolute.display()
+        )));
+    }
+    Ok(absolute)
+}
+
 fn resolve_driver_executable(browser: Browser, configured: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = configured {
-        if path.exists() {
-            return Ok(path.to_path_buf());
-        }
-        return Err(WebDriverError::new(format!(
-            "Configured WebDriver executable was not found: {}",
-            path.display()
-        )));
+        return explicit_driver(path);
     }
 
     let env_names: &[&str] = match browser {
@@ -1365,42 +1471,24 @@ fn resolve_driver_executable(browser: Browser, configured: Option<&Path>) -> Res
         Browser::Edge => &["MSEDGEDRIVER", "WEBDRIVER_EDGE_DRIVER"],
     };
     for name in env_names {
-        if let Some(value) = env::var_os(name) {
-            let path = PathBuf::from(value);
-            if path.exists() {
-                return Ok(path);
-            }
+        if let Some(value) = env::var_os(name).filter(|value| !value.is_empty()) {
+            return explicit_driver(Path::new(&value));
         }
     }
 
     let file_name = browser.driver_file_name();
-    for candidate in [
-        env::current_dir()?.join(file_name),
-        env::current_dir()?.join("drivers").join(file_name),
-    ] {
-        if candidate.exists() {
-            return Ok(candidate);
+    if let Some(path_env) = env::var_os("PATH") {
+        for directory in env::split_paths(&path_env).filter(|dir| dir.is_absolute()) {
+            let candidate = directory.join(file_name);
+            if is_driver_file(&candidate) {
+                return Ok(candidate);
+            }
         }
-    }
-
-    if let Some(found) = search_path(file_name) {
-        return Ok(found);
     }
 
     Err(WebDriverError::new(format!(
-        "WebDriver executable was not found. Put {file_name} on PATH, place it in ./drivers, or set driver_executable."
+        "Set driver_executable or install {file_name} in an absolute directory on PATH."
     )))
-}
-
-fn search_path(file_name: &str) -> Option<PathBuf> {
-    let path_env = env::var_os("PATH")?;
-    for directory in env::split_paths(&path_env) {
-        let candidate = directory.join(file_name);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 fn reserve_free_port() -> Result<u16> {
@@ -1408,133 +1496,158 @@ fn reserve_free_port() -> Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        let read = stream.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        if raw.len() > MAX_HTTP_RESPONSE_BYTES - read {
-            return Err(WebDriverError::new("HTTP response is too large."));
-        }
-        raw.extend_from_slice(&buffer[..read]);
+impl HttpResponse {
+    fn is_ready(&self) -> bool {
+        let Ok(data) = JsonParser::new(&self.body).parse() else {
+            return false;
+        };
+        matches!(
+            data.get("value").and_then(|value| value.get("ready")),
+            Some(Json::Bool(true))
+        )
     }
-    Ok(raw)
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<HttpResponse> {
-    let Some(header_end) = find_bytes(raw, b"\r\n\r\n") else {
-        return Err(WebDriverError::new(
-            "HTTP response did not contain headers.",
-        ));
-    };
-    let headers = std::str::from_utf8(&raw[..header_end])
-        .map_err(|error| WebDriverError::new(error.to_string()))?;
-    let mut body_bytes = raw[header_end + 4..].to_vec();
-
-    let mut lines = headers.lines();
-    let status_line = lines
-        .next()
-        .ok_or_else(|| WebDriverError::new("HTTP response had no status line."))?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| WebDriverError::new("HTTP response had an invalid status line."))?
-        .parse::<u16>()?;
-
-    let mut header_map = BTreeMap::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            header_map.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+fn http_line(reader: &mut impl BufRead, metadata: &mut usize) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Err(WebDriverError::new("Truncated HTTP metadata."));
+        }
+        let lf = available.iter().position(|&byte| byte == b'\n');
+        let count = lf.map_or(available.len(), |pos| pos + 1);
+        if count > MAX_HTTP_LINE_BYTES - line.len() || count > MAX_HTTP_METADATA_BYTES - *metadata {
+            return Err(WebDriverError::new("HTTP response metadata is too large."));
+        }
+        *metadata += count;
+        line.extend_from_slice(&available[..count]);
+        reader.consume(count);
+        if lf.is_some() {
+            if !line.ends_with(b"\r\n") {
+                return Err(WebDriverError::new("Invalid HTTP line terminator."));
+            }
+            line.truncate(line.len() - 2);
+            return Ok(line);
         }
     }
+}
 
-    if header_map
-        .get("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
-    {
-        body_bytes = decode_chunked_body(&body_bytes)?;
-    } else if let Some(length) = header_map.get("content-length") {
-        let length = length.parse::<usize>()?;
-        if length > MAX_HTTP_BODY_BYTES {
-            return Err(WebDriverError::new("HTTP response body is too large."));
-        }
-        if body_bytes.len() < length {
-            return Err(WebDriverError::new(
-                "HTTP response body is shorter than Content-Length.",
-            ));
-        }
-        if body_bytes.len() > length {
-            body_bytes.truncate(length);
-        }
+fn http_size(text: &[u8], radix: u32) -> Result<usize> {
+    let text = std::str::from_utf8(text).map_err(|_| WebDriverError::new("Invalid HTTP size."))?;
+    if text.is_empty() || text.starts_with('+') {
+        return Err(WebDriverError::new("Invalid HTTP size."));
     }
-    if body_bytes.len() > MAX_HTTP_BODY_BYTES {
+    Ok(usize::from_str_radix(text, radix)?)
+}
+
+fn append_http_body(reader: &mut impl BufRead, body: &mut Vec<u8>, mut count: usize) -> Result<()> {
+    if count > MAX_HTTP_BODY_BYTES - body.len() {
         return Err(WebDriverError::new("HTTP response body is too large."));
     }
-
-    let body =
-        String::from_utf8(body_bytes).map_err(|error| WebDriverError::new(error.to_string()))?;
-    Ok(HttpResponse { status, body })
+    while count != 0 {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Err(WebDriverError::new("Truncated HTTP response body."));
+        }
+        let take = available.len().min(count);
+        body.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        count -= take;
+    }
+    Ok(())
 }
 
-fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>> {
-    let mut decoded = Vec::new();
-    let mut pos = 0usize;
-    while pos < body.len() {
-        let Some(line_end) = find_bytes(&body[pos..], b"\r\n").map(|index| pos + index) else {
-            return Err(WebDriverError::new("Invalid chunked HTTP body."));
-        };
-        let size_bytes = &body[pos..line_end];
-        let size_bytes = if let Some(semicolon) = size_bytes.iter().position(|byte| *byte == b';') {
-            &size_bytes[..semicolon]
-        } else {
-            size_bytes
-        };
-        let size_text = std::str::from_utf8(size_bytes)
-            .map_err(|error| WebDriverError::new(error.to_string()))?
-            .trim();
-        if size_text.is_empty() {
-            return Err(WebDriverError::new("Invalid chunked HTTP body."));
+fn read_http_response(stream: impl Read) -> Result<HttpResponse> {
+    let mut reader = BufReader::new(stream);
+    let mut metadata = 0;
+    loop {
+        let status_line = http_line(&mut reader, &mut metadata)?;
+        let mut words = status_line
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|w| !w.is_empty());
+        let version = words.next();
+        let code = words.next().unwrap_or_default();
+        if !matches!(version, Some(b"HTTP/1.0" | b"HTTP/1.1")) || code.len() != 3 {
+            return Err(WebDriverError::new("Invalid HTTP status line."));
         }
-        let size = usize::from_str_radix(size_text, 16)?;
-        pos = line_end
-            .checked_add(2)
-            .ok_or_else(|| WebDriverError::new("Invalid chunked HTTP body."))?;
-        if size == 0 {
-            break;
+        let status = http_size(code, 10)? as u16;
+        if !(100..=599).contains(&status) || status == 101 {
+            return Err(WebDriverError::new("Unsupported HTTP status."));
         }
-        let end = pos
-            .checked_add(size)
-            .ok_or_else(|| WebDriverError::new("Invalid chunked HTTP body."))?;
-        if end > body.len() {
-            return Err(WebDriverError::new("Truncated chunked HTTP body."));
-        }
-        if size > MAX_HTTP_BODY_BYTES || decoded.len() > MAX_HTTP_BODY_BYTES - size {
-            return Err(WebDriverError::new("HTTP response body is too large."));
-        }
-        decoded.extend_from_slice(&body[pos..end]);
-        pos = end;
-        let crlf_end = pos
-            .checked_add(2)
-            .ok_or_else(|| WebDriverError::new("Invalid chunked HTTP body."))?;
-        if body.get(pos..crlf_end) == Some(b"\r\n") {
-            pos = crlf_end;
-        } else {
-            return Err(WebDriverError::new("Invalid chunked HTTP body."));
-        }
-    }
-    Ok(decoded)
-}
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
+        let mut length = None;
+        let mut chunked = false;
+        loop {
+            let line = http_line(&mut reader, &mut metadata)?;
+            if line.is_empty() {
+                break;
+            }
+            let colon = line
+                .iter()
+                .position(|&b| b == b':')
+                .filter(|&pos| pos > 0)
+                .ok_or_else(|| WebDriverError::new("Invalid HTTP header."))?;
+            let name = &line[..colon];
+            let value = line[colon + 1..].trim_ascii();
+            if name.eq_ignore_ascii_case(b"content-length") {
+                let size = http_size(value, 10)?;
+                if length.is_some_and(|old| old != size) {
+                    return Err(WebDriverError::new("Conflicting HTTP Content-Length."));
+                }
+                length = Some(size);
+            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                if chunked || !value.eq_ignore_ascii_case(b"chunked") {
+                    return Err(WebDriverError::new("Unsupported HTTP Transfer-Encoding."));
+                }
+                chunked = true;
+            }
+        }
+        if chunked && length.is_some() {
+            return Err(WebDriverError::new("Conflicting HTTP response framing."));
+        }
+        if status < 200 {
+            continue;
+        }
+        let mut body = Vec::new();
+        if status == 204 || status == 304 {
+            return Ok(HttpResponse {
+                status,
+                body: String::new(),
+            });
+        }
+        if chunked {
+            loop {
+                let line = http_line(&mut reader, &mut metadata)?;
+                let size = line
+                    .split(|&b| b == b';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_ascii();
+                let count = http_size(size, 16)?;
+                if count == 0 {
+                    while !http_line(&mut reader, &mut metadata)?.is_empty() {}
+                    break;
+                }
+                append_http_body(&mut reader, &mut body, count)?;
+                if !http_line(&mut reader, &mut metadata)?.is_empty() {
+                    return Err(WebDriverError::new("Invalid HTTP chunk terminator."));
+                }
+            }
+        } else if let Some(count) = length {
+            append_http_body(&mut reader, &mut body, count)?;
+        } else {
+            loop {
+                let count = reader.fill_buf()?.len();
+                if count == 0 {
+                    break;
+                }
+                append_http_body(&mut reader, &mut body, count)?;
+            }
+        }
+        let body = String::from_utf8(body).map_err(|e| WebDriverError::new(e.to_string()))?;
+        return Ok(HttpResponse { status, body });
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 fn json_escape(value: &str) -> String {
@@ -1569,7 +1682,10 @@ fn percent_encode_path_segment(value: &str) -> String {
     output
 }
 
-fn css_string_literal(value: &str) -> String {
+fn css_string_literal(value: &str) -> Result<String> {
+    if value.contains('\0') {
+        return Err(WebDriverError::new("A CSS attribute value cannot contain NUL."));
+    }
     let mut output = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -1582,22 +1698,7 @@ fn css_string_literal(value: &str) -> String {
         }
     }
     output.push('"');
-    output
-}
-
-fn css_escape_identifier(value: &str) -> String {
-    let mut output = String::new();
-    for (index, byte) in value.bytes().enumerate() {
-        let ascii_letter = byte.is_ascii_alphabetic();
-        let digit = byte.is_ascii_digit();
-        let safe = ascii_letter || digit || matches!(byte, b'_' | b'-');
-        if safe && !(index == 0 && digit) {
-            output.push(byte as char);
-        } else {
-            output.push_str(&format!("\\{byte:X} "));
-        }
-    }
-    output
+    Ok(output)
 }
 
 fn now_for_log() -> String {

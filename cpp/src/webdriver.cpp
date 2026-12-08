@@ -1,4 +1,5 @@
 #include "cppwebdriver/webdriver.hpp"
+#include "driver_peer.hpp"
 
 #ifdef _WIN32
 #include <WinSock2.h>
@@ -8,10 +9,13 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/syscall.h>
+#include <sched.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -21,10 +25,12 @@
 #include <array>
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include "log_file.hpp"
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -33,6 +39,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -171,6 +178,9 @@ std::string percent_encode_path_segment(std::string_view value)
 
 std::string css_string_literal(std::string_view value)
 {
+    if (value.find('\0') != std::string_view::npos) {
+        throw std::invalid_argument("A CSS attribute value cannot contain NUL.");
+    }
     std::string result = "\"";
     for (const auto raw : value) {
         const auto ch = static_cast<unsigned char>(raw);
@@ -189,79 +199,43 @@ std::string css_string_literal(std::string_view value)
     return result;
 }
 
-std::string css_escape_identifier(std::string_view value)
-{
-    std::string result;
-    for (std::size_t index = 0; index < value.size(); ++index) {
-        const auto ch = static_cast<unsigned char>(value[index]);
-        const bool ascii_letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-        const bool digit = ch >= '0' && ch <= '9';
-        const bool safe = ascii_letter || digit || ch == '_' || ch == '-';
-        if (safe && !(index == 0 && digit)) {
-            result.push_back(static_cast<char>(ch));
-            continue;
-        }
-        std::ostringstream escaped;
-        escaped << '\\' << std::hex << std::uppercase << static_cast<int>(ch) << ' ';
-        result += escaped.str();
-    }
-    return result;
-}
-
 class Logger {
 public:
     explicit Logger(const DebugOptions& options)
-        : enabled_(options.enabled),
-          dump_http_(options.dump_http),
-          path_(options.log_path)
+        : dump_http_(options.enabled && options.dump_http)
     {
-        if (enabled_ && path_.empty()) {
-            path_ = fs::current_path() / "webdriver-http.log";
-        }
-        if (enabled_ && !path_.empty()) {
-            const auto parent = path_.parent_path();
-            if (!parent.empty()) {
-                fs::create_directories(parent);
-            }
-            file_.open(path_, std::ios::app | std::ios::binary);
+        if (options.enabled) {
+            file_.emplace(detail::open_log(options.log_path.empty() ? fs::path("webdriver-http.log") : options.log_path));
         }
     }
 
     void log(std::string_view message)
     {
-        if (!enabled_) {
+        if (!file_) {
             return;
         }
         std::lock_guard lock(mutex_);
         const auto line = "[" + now_for_log() + "] " + std::string(message) + "\n";
-        if (file_.is_open()) {
-            file_ << line;
-            file_.flush();
-        } else {
-            std::cerr << line;
-        }
-#ifdef _WIN32
-        OutputDebugStringW(utf8_to_wide(line).c_str());
-#endif
+        file_->write_line(line);
     }
 
-    void http(std::string_view message)
+    void http_request(std::string_view method, std::size_t bytes)
     {
         if (dump_http_) {
-            log(message);
+            log("HTTP -> " + std::string(method) + " (" + std::to_string(bytes) + " body bytes)");
         }
     }
 
-    bool dumps_http() const noexcept
+    void http_response(int status, std::size_t bytes)
     {
-        return dump_http_;
+        if (dump_http_) {
+            log("HTTP <- " + std::to_string(status) + " (" + std::to_string(bytes) + " body bytes)");
+        }
     }
 
 private:
-    bool enabled_ = false;
     bool dump_http_ = false;
-    fs::path path_;
-    std::ofstream file_;
+    std::optional<detail::LogFile> file_;
     std::mutex mutex_;
 };
 
@@ -309,6 +283,7 @@ public:
     bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(value_); }
     bool is_string() const noexcept { return std::holds_alternative<std::string>(value_); }
     bool is_array() const noexcept { return std::holds_alternative<Array>(value_); }
+    bool is_true() const noexcept { return std::get_if<bool>(&value_) && std::get<bool>(value_); }
     bool is_object() const noexcept { return std::holds_alternative<Object>(value_); }
 
     const std::string& as_string() const
@@ -364,20 +339,20 @@ private:
     {
         if (std::holds_alternative<std::nullptr_t>(value_)) {
             stream << "null";
-        } else if (const auto* value = std::get_if<bool>(&value_)) {
-            stream << (*value ? "true" : "false");
-        } else if (const auto* value = std::get_if<double>(&value_)) {
-            if (std::isfinite(*value) && std::floor(*value) == *value) {
-                stream << static_cast<std::int64_t>(*value);
+        } else if (const auto* bool_value = std::get_if<bool>(&value_)) {
+            stream << (*bool_value ? "true" : "false");
+        } else if (const auto* number_value = std::get_if<double>(&value_)) {
+            if (std::isfinite(*number_value) && std::floor(*number_value) == *number_value) {
+                stream << static_cast<std::int64_t>(*number_value);
             } else {
-                stream << std::setprecision(17) << *value;
+                stream << std::setprecision(17) << *number_value;
             }
-        } else if (const auto* value = std::get_if<std::string>(&value_)) {
-            write_string(stream, *value);
-        } else if (const auto* value = std::get_if<Array>(&value_)) {
+        } else if (const auto* string_value = std::get_if<std::string>(&value_)) {
+            write_string(stream, *string_value);
+        } else if (const auto* array_value = std::get_if<Array>(&value_)) {
             stream << '[';
             bool first = true;
-            for (const auto& item : *value) {
+            for (const auto& item : *array_value) {
                 if (!first) {
                     stream << ',';
                 }
@@ -441,7 +416,7 @@ public:
     Json parse()
     {
         skip_ws();
-        auto result = parse_value();
+        auto result = parse_value(0);
         skip_ws();
         if (pos_ != input_.size()) {
             fail("Unexpected trailing characters.");
@@ -450,21 +425,33 @@ public:
     }
 
 private:
-    Json parse_value()
+    void require_value_slot() const
     {
+        if (values_remaining_ == 0) {
+            fail("JSON response exceeds the supported value count.");
+        }
+    }
+
+    Json parse_value(unsigned depth)
+    {
+        require_value_slot();
+        --values_remaining_;
         skip_ws();
         if (pos_ >= input_.size()) {
             fail("Unexpected end of JSON.");
         }
         const auto ch = input_[pos_];
+        if ((ch == '{' || ch == '[') && depth >= 64) {
+            fail("JSON nesting exceeds the supported depth.");
+        }
         if (ch == '"') {
             return Json(parse_string());
         }
         if (ch == '{') {
-            return parse_object();
+            return parse_object(depth + 1);
         }
         if (ch == '[') {
-            return parse_array();
+            return parse_array(depth + 1);
         }
         if (ch == '-' || std::isdigit(static_cast<unsigned char>(ch))) {
             return parse_number();
@@ -481,7 +468,7 @@ private:
         fail("Unexpected JSON token.");
     }
 
-    Json parse_object()
+    Json parse_object(unsigned depth)
     {
         expect('{');
         Json::Object object;
@@ -490,11 +477,12 @@ private:
             return Json(std::move(object));
         }
         while (true) {
+            require_value_slot();
             skip_ws();
             const auto key = parse_string();
             skip_ws();
             expect(':');
-            object.emplace(key, parse_value());
+            object.emplace(key, parse_value(depth));
             skip_ws();
             if (try_consume('}')) {
                 break;
@@ -504,7 +492,7 @@ private:
         return Json(std::move(object));
     }
 
-    Json parse_array()
+    Json parse_array(unsigned depth)
     {
         expect('[');
         Json::Array array;
@@ -513,7 +501,7 @@ private:
             return Json(std::move(array));
         }
         while (true) {
-            array.emplace_back(parse_value());
+            array.emplace_back(parse_value(depth));
             skip_ws();
             if (try_consume(']')) {
                 break;
@@ -692,6 +680,7 @@ private:
 
     std::string_view input_;
     std::size_t pos_ = 0;
+    std::size_t values_remaining_ = 65'536;
 };
 
 struct HttpResponse {
@@ -699,694 +688,422 @@ struct HttpResponse {
     std::string body;
 };
 
-#ifdef _WIN32
-DWORD checked_dword_size(std::size_t value, std::string_view name)
+using HttpClock = std::chrono::steady_clock;
+using HttpDeadline = HttpClock::time_point;
+
+HttpDeadline deadline_after(std::chrono::milliseconds timeout)
 {
-    if (value > static_cast<std::size_t>(std::numeric_limits<DWORD>::max())) {
-        throw std::runtime_error(std::string(name) + " is too large.");
+    const auto now = HttpClock::now();
+    if (timeout <= 0ms) {
+        return now;
     }
-    return static_cast<DWORD>(value);
+    if (timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(HttpDeadline::max() - now)) {
+        return HttpDeadline::max();
+    }
+    return now + timeout;
 }
 
-class HttpClient {
+void check_deadline(HttpDeadline deadline)
+{
+    if (HttpClock::now() >= deadline) {
+        throw std::runtime_error("WebDriver HTTP request timed out.");
+    }
+}
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+constexpr auto invalid_socket = INVALID_SOCKET;
+using SocketLength = int;
+int socket_error() { return WSAGetLastError(); }
+bool socket_interrupted(int error) { return error == WSAEINTR; }
+bool socket_would_block(int error) { return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS; }
+
+class WinsockRuntime {
 public:
-    HttpClient(std::string host, std::uint16_t port, std::chrono::milliseconds timeout, Logger& logger)
-        : host_(std::move(host)),
-          port_(port),
-          timeout_(timeout),
-          logger_(logger)
+    WinsockRuntime()
     {
-    }
-
-    HttpResponse request(std::string_view method, std::string_view path, std::string_view body = {})
-    {
-        if (body.size() > kMaxHttpBodyBytes) {
-            throw std::runtime_error("HTTP request body is too large.");
-        }
-        if (logger_.dumps_http()) {
-            logger_.http(std::string("HTTP -> ") + std::string(method) + " " + std::string(path) + (body.empty() ? "" : " " + std::string(body)));
-        }
-
-        auto socket_handle = connect_socket(host_, port_, timeout_);
-        std::string request_text;
-        request_text.reserve(method.size() + path.size() + body.size() + 160);
-        request_text.append(method);
-        request_text.push_back(' ');
-        request_text.append(path);
-        request_text.append(" HTTP/1.1\r\nHost: ");
-        request_text.append(host_);
-        request_text.push_back(':');
-        request_text.append(std::to_string(port_));
-        request_text.append("\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: ");
-        request_text.append(std::to_string(body.size()));
-        request_text.append("\r\n\r\n");
-        request_text.append(body);
-
-        send_all(socket_handle.get(), request_text);
-        auto response = parse_http_response(read_all(socket_handle.get()));
-        if (logger_.dumps_http()) {
-            logger_.http("HTTP <- " + std::to_string(response.status) + (response.body.empty() ? "" : " " + response.body));
-        }
-        return response;
-    }
-
-private:
-    class WinsockRuntime {
-    public:
-        WinsockRuntime()
-        {
-            WSADATA data{};
-            const auto result = WSAStartup(MAKEWORD(2, 2), &data);
-            if (result != 0) {
-                throw std::runtime_error("WSAStartup failed: " + std::to_string(result));
-            }
-        }
-
-        ~WinsockRuntime()
-        {
-            WSACleanup();
-        }
-
-        WinsockRuntime(const WinsockRuntime&) = delete;
-        WinsockRuntime& operator=(const WinsockRuntime&) = delete;
-    };
-
-    class SocketHandle {
-    public:
-        SocketHandle() = default;
-        explicit SocketHandle(SOCKET handle) : handle_(handle) {}
-        ~SocketHandle()
-        {
-            if (handle_ != INVALID_SOCKET) {
-                closesocket(handle_);
-            }
-        }
-
-        SocketHandle(const SocketHandle&) = delete;
-        SocketHandle& operator=(const SocketHandle&) = delete;
-
-        SocketHandle(SocketHandle&& other) noexcept : handle_(std::exchange(other.handle_, INVALID_SOCKET)) {}
-        SocketHandle& operator=(SocketHandle&& other) noexcept
-        {
-            if (this != &other) {
-                if (handle_ != INVALID_SOCKET) {
-                    closesocket(handle_);
-                }
-                handle_ = std::exchange(other.handle_, INVALID_SOCKET);
-            }
-            return *this;
-        }
-
-        SOCKET get() const noexcept { return handle_; }
-        explicit operator bool() const noexcept { return handle_ != INVALID_SOCKET; }
-
-    private:
-        SOCKET handle_ = INVALID_SOCKET;
-    };
-
-    struct AddrInfoDeleter {
-        void operator()(addrinfo* value) const noexcept
-        {
-            if (value != nullptr) {
-                freeaddrinfo(value);
-            }
-        }
-    };
-
-    using AddrInfoPtr = std::unique_ptr<addrinfo, AddrInfoDeleter>;
-
-    static std::string socket_error_message(int error_code)
-    {
-        return "Winsock error " + std::to_string(error_code);
-    }
-
-    static DWORD checked_socket_timeout(std::chrono::milliseconds timeout)
-    {
-        if (timeout.count() < 0 || timeout.count() > std::numeric_limits<DWORD>::max()) {
-            throw std::runtime_error("Socket timeout is out of range.");
-        }
-        return static_cast<DWORD>(timeout.count());
-    }
-
-    static void set_socket_timeouts(SOCKET socket_handle, std::chrono::milliseconds timeout)
-    {
-        const auto value = checked_socket_timeout(timeout);
-        if (setsockopt(socket_handle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&value), sizeof(value)) == SOCKET_ERROR) {
-            throw std::runtime_error("setsockopt SO_RCVTIMEO failed: " + socket_error_message(WSAGetLastError()));
-        }
-        if (setsockopt(socket_handle, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&value), sizeof(value)) == SOCKET_ERROR) {
-            throw std::runtime_error("setsockopt SO_SNDTIMEO failed: " + socket_error_message(WSAGetLastError()));
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+            throw std::runtime_error("WSAStartup failed.");
         }
     }
-
-    static SocketHandle connect_socket(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout)
-    {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        hints.ai_protocol = IPPROTO_TCP;
-
-        addrinfo* raw_result = nullptr;
-        const auto port_text = std::to_string(port);
-        const auto rc = getaddrinfo(host.c_str(), port_text.c_str(), &hints, &raw_result);
-        if (rc != 0) {
-            throw std::runtime_error("getaddrinfo failed: " + std::to_string(rc));
-        }
-        AddrInfoPtr result(raw_result);
-
-        std::string last_error;
-        for (auto* item = result.get(); item != nullptr; item = item->ai_next) {
-            SocketHandle socket_handle(socket(item->ai_family, item->ai_socktype, item->ai_protocol));
-            if (!socket_handle) {
-                last_error = socket_error_message(WSAGetLastError());
-                continue;
-            }
-
-            set_socket_timeouts(socket_handle.get(), timeout);
-            if (connect(socket_handle.get(), item->ai_addr, checked_int_size(item->ai_addrlen, "socket address length")) == 0) {
-                return socket_handle;
-            }
-            last_error = socket_error_message(WSAGetLastError());
-        }
-
-        throw std::runtime_error("connect failed: " + last_error);
-    }
-
-    static void send_all(SOCKET socket_handle, std::string_view data)
-    {
-        const char* cursor = data.data();
-        std::size_t remaining = data.size();
-        while (remaining > 0) {
-            const auto chunk_size = std::min(
-                remaining,
-                static_cast<std::size_t>(std::numeric_limits<int>::max()));
-            const auto sent = send(socket_handle, cursor, checked_int_size(chunk_size, "socket send size"), 0);
-            if (sent == SOCKET_ERROR) {
-                throw std::runtime_error("send failed: " + socket_error_message(WSAGetLastError()));
-            }
-            if (sent == 0) {
-                throw std::runtime_error("send failed: connection closed.");
-            }
-            cursor += sent;
-            remaining -= static_cast<std::size_t>(sent);
-        }
-    }
-
-    static std::string read_all(SOCKET socket_handle)
-    {
-        std::string response;
-        std::array<char, 8192> buffer{};
-        while (true) {
-            const auto received = recv(socket_handle, buffer.data(), checked_int_size(buffer.size(), "socket receive buffer"), 0);
-            if (received == SOCKET_ERROR) {
-                throw std::runtime_error("recv failed: " + socket_error_message(WSAGetLastError()));
-            }
-            if (received == 0) {
-                break;
-            }
-            if (response.size() > kMaxHttpBodyBytes - static_cast<std::size_t>(received)) {
-                throw std::runtime_error("HTTP response body is too large.");
-            }
-            response.append(buffer.data(), static_cast<std::size_t>(received));
-        }
-        return response;
-    }
-
-    static std::string trim_ascii(std::string value)
-    {
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
-            value.erase(value.begin());
-        }
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
-            value.pop_back();
-        }
-        return value;
-    }
-
-    static std::string decode_chunked_body(std::string_view body)
-    {
-        std::string decoded;
-        std::size_t pos = 0;
-        while (pos < body.size()) {
-            const auto line_end = body.find("\r\n", pos);
-            if (line_end == std::string_view::npos) {
-                throw std::runtime_error("Invalid chunked HTTP body.");
-            }
-
-            auto size_text = std::string(body.substr(pos, line_end - pos));
-            if (const auto semicolon = size_text.find(';'); semicolon != std::string::npos) {
-                size_text.resize(semicolon);
-            }
-            size_text = trim_ascii(size_text);
-            if (size_text.empty()) {
-                throw std::runtime_error("Invalid chunked HTTP body.");
-            }
-            std::size_t parsed = 0;
-            const auto chunk_size_ull = std::stoull(size_text, &parsed, 16);
-            if (parsed != size_text.size() || chunk_size_ull > std::numeric_limits<std::size_t>::max()) {
-                throw std::runtime_error("Invalid chunked HTTP body.");
-            }
-            const auto chunk_size = static_cast<std::size_t>(chunk_size_ull);
-            pos = line_end + 2;
-            if (chunk_size == 0) {
-                break;
-            }
-            if (chunk_size > body.size() - pos) {
-                throw std::runtime_error("Truncated chunked HTTP body.");
-            }
-            if (chunk_size > kMaxHttpBodyBytes || decoded.size() > kMaxHttpBodyBytes - chunk_size) {
-                throw std::runtime_error("HTTP response body is too large.");
-            }
-            decoded.append(body.data() + pos, chunk_size);
-            pos += chunk_size;
-            if (body.size() - pos < 2 || body.substr(pos, 2) != "\r\n") {
-                throw std::runtime_error("Invalid chunked HTTP body.");
-            }
-            pos += 2;
-        }
-        return decoded;
-    }
-
-    static HttpResponse parse_http_response(const std::string& raw_response)
-    {
-        const auto header_end = raw_response.find("\r\n\r\n");
-        if (header_end == std::string::npos) {
-            throw std::runtime_error("HTTP response did not contain headers.");
-        }
-
-        const auto header_text = raw_response.substr(0, header_end);
-        auto body = raw_response.substr(header_end + 4);
-
-        std::istringstream headers(header_text);
-        std::string status_line;
-        std::getline(headers, status_line);
-        if (!status_line.empty() && status_line.back() == '\r') {
-            status_line.pop_back();
-        }
-
-        std::istringstream status_stream(status_line);
-        std::string http_version;
-        int status = 0;
-        status_stream >> http_version >> status;
-        if (status == 0) {
-            throw std::runtime_error("HTTP response had an invalid status line: " + status_line);
-        }
-
-        std::map<std::string, std::string> header_map;
-        std::string line;
-        while (std::getline(headers, line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            const auto colon = line.find(':');
-            if (colon == std::string::npos) {
-                continue;
-            }
-            auto name = lower_ascii(trim_ascii(line.substr(0, colon)));
-            auto value = trim_ascii(line.substr(colon + 1));
-            header_map[std::move(name)] = std::move(value);
-        }
-
-        if (const auto found = header_map.find("transfer-encoding"); found != header_map.end() && lower_ascii(found->second).find("chunked") != std::string::npos) {
-            body = decode_chunked_body(body);
-        } else if (const auto found = header_map.find("content-length"); found != header_map.end()) {
-            std::size_t parsed = 0;
-            const auto length_ull = std::stoull(found->second, &parsed, 10);
-            if (parsed != found->second.size() || length_ull > std::numeric_limits<std::size_t>::max()) {
-                throw std::runtime_error("Invalid Content-Length header.");
-            }
-            const auto length = static_cast<std::size_t>(length_ull);
-            if (length > kMaxHttpBodyBytes) {
-                throw std::runtime_error("HTTP response body is too large.");
-            }
-            if (body.size() < length) {
-                throw std::runtime_error("HTTP response body is shorter than Content-Length.");
-            }
-            if (body.size() > length) {
-                body.resize(length);
-            }
-        }
-
-        return HttpResponse{status, std::move(body)};
-    }
-
-    WinsockRuntime winsock_;
-    std::string host_;
-    std::uint16_t port_ = 0;
-    std::chrono::milliseconds timeout_;
-    Logger& logger_;
+    ~WinsockRuntime() { WSACleanup(); }
 };
 #else
-class SocketHandle {
+using NativeSocket = int;
+constexpr auto invalid_socket = -1;
+using SocketLength = socklen_t;
+int socket_error() { return errno; }
+bool socket_interrupted(int error) { return error == EINTR; }
+bool socket_would_block(int error) { return error == EAGAIN || error == EWOULDBLOCK || error == EINPROGRESS; }
+#endif
+
+[[noreturn]] void throw_socket_error(const char* operation, int error)
+{
+    throw std::runtime_error(std::string(operation) + " failed (socket error " + std::to_string(error) + ").");
+}
+
+class HttpSocket {
 public:
-    SocketHandle() = default;
-    explicit SocketHandle(int handle) : handle_(handle) {}
-    ~SocketHandle()
+    HttpSocket()
+#ifdef _WIN32
+        : handle_(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+                            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT))
+#else
+        : handle_(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP))
+#endif
     {
-        if (handle_ >= 0) {
-            close(handle_);
+        if (handle_ == invalid_socket) {
+            throw_socket_error("socket", socket_error());
         }
     }
 
-    SocketHandle(const SocketHandle&) = delete;
-    SocketHandle& operator=(const SocketHandle&) = delete;
-
-    SocketHandle(SocketHandle&& other) noexcept : handle_(std::exchange(other.handle_, -1)) {}
-    SocketHandle& operator=(SocketHandle&& other) noexcept
+    ~HttpSocket()
     {
-        if (this != &other) {
-            if (handle_ >= 0) {
-                close(handle_);
+#ifdef _WIN32
+        closesocket(handle_);
+#else
+        close(handle_);
+#endif
+    }
+
+    HttpSocket(const HttpSocket&) = delete;
+    HttpSocket& operator=(const HttpSocket&) = delete;
+    NativeSocket get() const noexcept { return handle_; }
+
+    void connect_to(const std::string& host, std::uint16_t port, HttpDeadline deadline)
+    {
+        check_deadline(deadline);
+#ifdef _WIN32
+        unsigned long enabled = 1;
+        if (ioctlsocket(handle_, FIONBIO, &enabled) != 0) {
+            throw_socket_error("ioctlsocket", socket_error());
+        }
+#else
+        const int flags = fcntl(handle_, F_GETFL);
+        if (flags < 0 || fcntl(handle_, F_SETFL, flags | O_NONBLOCK) < 0) {
+            throw_socket_error("fcntl", socket_error());
+        }
+#if defined(SO_NOSIGPIPE) && !defined(MSG_NOSIGNAL)
+        const int enabled = 1;
+        if (setsockopt(handle_, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0) {
+            throw_socket_error("setsockopt", socket_error());
+        }
+#elif !defined(MSG_NOSIGNAL)
+        throw std::runtime_error("This platform cannot suppress SIGPIPE on a driver socket.");
+#endif
+#endif
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port);
+        if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
+            throw std::runtime_error("Invalid WebDriver service address.");
+        }
+        if (connect(handle_, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) {
+            return;
+        }
+        const int error = socket_error();
+        if (!socket_would_block(error) && !socket_interrupted(error)) {
+            throw_socket_error("connect", error);
+        }
+        wait(true, deadline);
+        int result = 0;
+        SocketLength length = sizeof(result);
+        if (getsockopt(handle_, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&result), &length) != 0) {
+            throw_socket_error("getsockopt", socket_error());
+        }
+        if (result != 0) {
+            throw_socket_error("connect", result);
+        }
+    }
+
+    void write(std::string_view bytes, HttpDeadline deadline)
+    {
+        while (!bytes.empty()) {
+            wait(true, deadline);
+#if defined(MSG_NOSIGNAL) && !defined(_WIN32)
+            constexpr int send_flags = MSG_NOSIGNAL;
+#else
+            constexpr int send_flags = 0;
+#endif
+            const auto count = static_cast<int>(std::min<std::size_t>(bytes.size(), std::numeric_limits<int>::max()));
+            const auto sent = send(handle_, bytes.data(), count, send_flags);
+            if (sent < 0) {
+                const int error = socket_error();
+                if (socket_would_block(error) || socket_interrupted(error)) {
+                    continue;
+                }
+                throw_socket_error("send", error);
             }
-            handle_ = std::exchange(other.handle_, -1);
+            if (sent == 0) {
+                throw std::runtime_error("WebDriver connection closed during send.");
+            }
+            bytes.remove_prefix(static_cast<std::size_t>(sent));
         }
-        return *this;
     }
 
-    int get() const noexcept { return handle_; }
-    explicit operator bool() const noexcept { return handle_ >= 0; }
+    std::size_t read(char* buffer, int capacity, HttpDeadline deadline)
+    {
+        for (;;) {
+            wait(false, deadline);
+            const auto received = recv(handle_, buffer, capacity, 0);
+            if (received >= 0) {
+                return static_cast<std::size_t>(received);
+            }
+            const int error = socket_error();
+            if (!socket_would_block(error) && !socket_interrupted(error)) {
+                throw_socket_error("recv", error);
+            }
+        }
+    }
 
 private:
-    int handle_ = -1;
-};
-
-struct AddrInfoDeleter {
-    void operator()(addrinfo* value) const noexcept
+    void wait(bool writing, HttpDeadline deadline)
     {
-        if (value != nullptr) {
-            freeaddrinfo(value);
+        for (;;) {
+            const auto remaining = deadline - HttpClock::now();
+            if (remaining <= HttpClock::duration::zero()) {
+                throw std::runtime_error("WebDriver HTTP request timed out.");
+            }
+            const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+            const int timeout = static_cast<int>(std::min<std::int64_t>(milliseconds, std::numeric_limits<int>::max()));
+#ifdef _WIN32
+            WSAPOLLFD item{handle_, static_cast<short>(writing ? POLLWRNORM : POLLRDNORM), 0};
+            const int result = WSAPoll(&item, 1, timeout);
+#else
+            pollfd item{handle_, static_cast<short>(writing ? POLLOUT : POLLIN), 0};
+            const int result = poll(&item, 1, timeout);
+#endif
+            if (result > 0) {
+                check_deadline(deadline);
+                return;
+            }
+            if (result < 0 && !socket_interrupted(socket_error())) {
+                throw_socket_error("socket poll", socket_error());
+            }
         }
     }
+
+    NativeSocket handle_;
 };
 
-using AddrInfoPtr = std::unique_ptr<addrinfo, AddrInfoDeleter>;
+constexpr std::size_t kMaxHttpMetadataBytes = 1024 * 1024;
+constexpr std::size_t kMaxHttpLineBytes = 16 * 1024;
 
-std::string trim_ascii(std::string value)
+std::string_view trim_http_whitespace(std::string_view text)
 {
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
-        value.erase(value.begin());
+    const auto first = text.find_first_not_of(" \t");
+    if (first == std::string_view::npos) {
+        return {};
     }
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
-        value.pop_back();
+    return text.substr(first, text.find_last_not_of(" \t") - first + 1);
+}
+
+std::size_t parse_http_size(std::string_view text, int base)
+{
+    std::size_t value = 0;
+    if (text.empty()) {
+        throw std::runtime_error("Missing HTTP size.");
+    }
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value, base);
+    if (result.ec != std::errc{} || result.ptr != end) {
+        throw std::runtime_error("Invalid HTTP size.");
     }
     return value;
 }
 
-void set_socket_timeouts(int socket_handle, std::chrono::milliseconds timeout)
-{
-    timeval value{};
-    value.tv_sec = static_cast<time_t>(timeout.count() / 1000);
-    value.tv_usec = static_cast<suseconds_t>((timeout.count() % 1000) * 1000);
-    setsockopt(socket_handle, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value));
-    setsockopt(socket_handle, SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value));
-}
-
-SocketHandle connect_socket(const std::string& host, std::uint16_t port, std::chrono::milliseconds timeout)
-{
-    addrinfo hints{};
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    addrinfo* raw_result = nullptr;
-    const auto port_text = std::to_string(port);
-    const auto rc = getaddrinfo(host.c_str(), port_text.c_str(), &hints, &raw_result);
-    if (rc != 0) {
-        throw std::runtime_error("getaddrinfo failed: " + std::string(gai_strerror(rc)));
-    }
-    AddrInfoPtr result(raw_result);
-
-    std::string last_error;
-    for (auto* item = result.get(); item != nullptr; item = item->ai_next) {
-        SocketHandle socket_handle(socket(item->ai_family, item->ai_socktype, item->ai_protocol));
-        if (!socket_handle) {
-            last_error = posix_error_message(errno);
-            continue;
-        }
-
-        set_socket_timeouts(socket_handle.get(), timeout);
-        if (connect(socket_handle.get(), item->ai_addr, item->ai_addrlen) == 0) {
-            return socket_handle;
-        }
-        last_error = posix_error_message(errno);
-    }
-
-    throw std::runtime_error("connect failed: " + last_error);
-}
-
-void send_all(int socket_handle, std::string_view data)
-{
-    const char* cursor = data.data();
-    std::size_t remaining = data.size();
-    while (remaining > 0) {
-        const auto chunk_size = std::min(
-            remaining,
-            static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()));
-        const auto sent = send(socket_handle, cursor, chunk_size, 0);
-        if (sent < 0 && errno == EINTR) {
-            continue;
-        }
-        if (sent <= 0) {
-            throw std::runtime_error("send failed: " + posix_error_message(errno));
-        }
-        cursor += sent;
-        remaining -= static_cast<std::size_t>(sent);
-    }
-}
-
-std::string read_all(int socket_handle)
-{
-    std::string response;
-    std::array<char, 8192> buffer{};
-    while (true) {
-        const auto received = recv(socket_handle, buffer.data(), buffer.size(), 0);
-        if (received < 0 && errno == EINTR) {
-            continue;
-        }
-        if (received < 0) {
-            throw std::runtime_error("recv failed: " + posix_error_message(errno));
-        }
-        if (received == 0) {
-            break;
-        }
-        if (response.size() > kMaxHttpBodyBytes - static_cast<std::size_t>(received)) {
-            throw std::runtime_error("HTTP response body is too large.");
-        }
-        response.append(buffer.data(), static_cast<std::size_t>(received));
-    }
-    return response;
-}
-
-std::string decode_chunked_body(std::string_view body)
-{
-    std::string decoded;
-    std::size_t pos = 0;
-    while (pos < body.size()) {
-        const auto line_end = body.find("\r\n", pos);
-        if (line_end == std::string_view::npos) {
-            throw std::runtime_error("Invalid chunked HTTP body.");
-        }
-
-        auto size_text = std::string(body.substr(pos, line_end - pos));
-        if (const auto semicolon = size_text.find(';'); semicolon != std::string::npos) {
-            size_text.resize(semicolon);
-        }
-        size_text = trim_ascii(size_text);
-        if (size_text.empty()) {
-            throw std::runtime_error("Invalid chunked HTTP body.");
-        }
-        std::size_t parsed = 0;
-        const auto chunk_size_ull = std::stoull(size_text, &parsed, 16);
-        if (parsed != size_text.size() || chunk_size_ull > std::numeric_limits<std::size_t>::max()) {
-            throw std::runtime_error("Invalid chunked HTTP body.");
-        }
-        const auto chunk_size = static_cast<std::size_t>(chunk_size_ull);
-        pos = line_end + 2;
-        if (chunk_size == 0) {
-            break;
-        }
-        if (chunk_size > body.size() - pos) {
-            throw std::runtime_error("Truncated chunked HTTP body.");
-        }
-        if (chunk_size > kMaxHttpBodyBytes || decoded.size() > kMaxHttpBodyBytes - chunk_size) {
-            throw std::runtime_error("HTTP response body is too large.");
-        }
-        decoded.append(body.data() + pos, chunk_size);
-        pos += chunk_size;
-        if (body.size() - pos < 2 || body.substr(pos, 2) != "\r\n") {
-            throw std::runtime_error("Invalid chunked HTTP body.");
-        }
-        pos += 2;
-    }
-    return decoded;
-}
-
-HttpResponse parse_http_response(const std::string& raw_response)
-{
-    const auto header_end = raw_response.find("\r\n\r\n");
-    if (header_end == std::string::npos) {
-        throw std::runtime_error("HTTP response did not contain headers.");
-    }
-
-    const auto header_text = raw_response.substr(0, header_end);
-    auto body = raw_response.substr(header_end + 4);
-
-    std::istringstream headers(header_text);
-    std::string status_line;
-    std::getline(headers, status_line);
-    if (!status_line.empty() && status_line.back() == '\r') {
-        status_line.pop_back();
-    }
-
-    std::istringstream status_stream(status_line);
-    std::string http_version;
-    int status = 0;
-    status_stream >> http_version >> status;
-    if (status == 0) {
-        throw std::runtime_error("HTTP response had an invalid status line: " + status_line);
-    }
-
-    std::map<std::string, std::string> header_map;
-    std::string line;
-    while (std::getline(headers, line)) {
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        const auto colon = line.find(':');
-        if (colon == std::string::npos) {
-            continue;
-        }
-        auto name = lower_ascii(trim_ascii(line.substr(0, colon)));
-        auto value = trim_ascii(line.substr(colon + 1));
-        header_map[std::move(name)] = std::move(value);
-    }
-
-    if (const auto found = header_map.find("transfer-encoding"); found != header_map.end() && lower_ascii(found->second).find("chunked") != std::string::npos) {
-        body = decode_chunked_body(body);
-    } else if (const auto found = header_map.find("content-length"); found != header_map.end()) {
-        std::size_t parsed = 0;
-        const auto length_ull = std::stoull(found->second, &parsed, 10);
-        if (parsed != found->second.size() || length_ull > std::numeric_limits<std::size_t>::max()) {
-            throw std::runtime_error("Invalid Content-Length header.");
-        }
-        const auto length = static_cast<std::size_t>(length_ull);
-        if (length > kMaxHttpBodyBytes) {
-            throw std::runtime_error("HTTP response body is too large.");
-        }
-        if (body.size() < length) {
-            throw std::runtime_error("HTTP response body is shorter than Content-Length.");
-        }
-        if (body.size() > length) {
-            body.resize(length);
-        }
-    }
-
-    return HttpResponse{status, std::move(body)};
-}
-
-class HttpClient {
+class HttpResponseReader {
 public:
-    HttpClient(std::string host, std::uint16_t port, std::chrono::milliseconds timeout, Logger& logger)
-        : host_(std::move(host)),
-          port_(port),
-          timeout_(timeout),
-          logger_(logger)
+    HttpResponseReader(HttpSocket& socket, HttpDeadline deadline) : socket_(socket), deadline_(deadline) {}
+
+    HttpResponse response()
     {
-    }
-
-    HttpResponse request(std::string_view method, std::string_view path, std::string_view body = {})
-    {
-        if (body.size() > kMaxHttpBodyBytes) {
-            throw std::runtime_error("HTTP request body is too large.");
+        for (;;) {
+            const auto status_line = line();
+            std::istringstream status_stream(status_line);
+            std::string version, code;
+            status_stream >> version >> code;
+            if ((version != "HTTP/1.1" && version != "HTTP/1.0") || code.size() != 3) {
+                throw std::runtime_error("Invalid HTTP status line.");
+            }
+            const auto status = static_cast<int>(parse_http_size(code, 10));
+            if (status < 100 || status > 599 || status == 101) {
+                throw std::runtime_error("Unsupported HTTP status.");
+            }
+            std::optional<std::size_t> length;
+            bool chunked = false;
+            for (std::string header; !(header = line()).empty();) {
+                const auto colon = header.find(':');
+                if (colon == 0 || colon == std::string::npos) {
+                    throw std::runtime_error("Invalid HTTP header.");
+                }
+                const auto name = lower_ascii(header.substr(0, colon));
+                const auto value = trim_http_whitespace(std::string_view(header).substr(colon + 1));
+                if (name == "content-length") {
+                    const auto size = parse_http_size(value, 10);
+                    if (length && *length != size) {
+                        throw std::runtime_error("Conflicting HTTP Content-Length.");
+                    }
+                    length = size;
+                } else if (name == "transfer-encoding") {
+                    if (chunked || lower_ascii(value) != "chunked") {
+                        throw std::runtime_error("Unsupported HTTP Transfer-Encoding.");
+                    }
+                    chunked = true;
+                }
+            }
+            if (chunked && length) {
+                throw std::runtime_error("Conflicting HTTP response framing.");
+            }
+            if (status < 200) {
+                continue;
+            }
+            HttpResponse result{status, {}};
+            if (status == 204 || status == 304) {
+                return result;
+            }
+            if (chunked) {
+                for (;;) {
+                    const auto chunk = line();
+                    const auto count = parse_http_size(trim_http_whitespace(std::string_view(chunk).substr(0, chunk.find(';'))), 16);
+                    if (count == 0) {
+                        while (!line().empty()) {
+                            // Consume trailer fields through their terminating empty line.
+                        }
+                        return result;
+                    }
+                    append(result.body, count);
+                    if (!line().empty()) {
+                        throw std::runtime_error("Invalid HTTP chunk terminator.");
+                    }
+                }
+            }
+            if (length) {
+                append(result.body, *length);
+            } else {
+                while (fill()) {
+                    append(result.body, available_.size());
+                }
+            }
+            return result;
         }
-        if (logger_.dumps_http()) {
-            logger_.http(std::string("HTTP -> ") + std::string(method) + " " + std::string(path) + (body.empty() ? "" : " " + std::string(body)));
-        }
-
-        auto socket_handle = connect_socket(host_, port_, timeout_);
-        std::ostringstream request_stream;
-        request_stream
-            << method << ' ' << path << " HTTP/1.1\r\n"
-            << "Host: " << host_ << ':' << port_ << "\r\n"
-            << "Content-Type: application/json\r\n"
-            << "Accept: application/json\r\n"
-            << "Connection: close\r\n"
-            << "Content-Length: " << body.size() << "\r\n\r\n"
-            << body;
-
-        send_all(socket_handle.get(), request_stream.str());
-        auto response = parse_http_response(read_all(socket_handle.get()));
-        if (logger_.dumps_http()) {
-            logger_.http("HTTP <- " + std::to_string(response.status) + (response.body.empty() ? "" : " " + response.body));
-        }
-        return response;
     }
 
 private:
-    std::string host_;
-    std::uint16_t port_ = 0;
-    std::chrono::milliseconds timeout_;
-    Logger& logger_;
-};
-#endif
-
-#ifdef _WIN32
-class WsaSession {
-public:
-    WsaSession()
+    bool fill()
     {
-        WSADATA data{};
-        const auto result = WSAStartup(MAKEWORD(2, 2), &data);
-        if (result != 0) {
-            throw std::runtime_error("WSAStartup failed: " + std::to_string(result));
+        check_deadline(deadline_);
+        if (!available_.empty()) {
+            return true;
+        }
+        const auto size = socket_.read(buffer_.data(), static_cast<int>(buffer_.size()), deadline_);
+        available_ = std::string_view(buffer_.data(), size);
+        return size != 0;
+    }
+
+    std::string line()
+    {
+        std::string value;
+        while (fill()) {
+            const auto lf = available_.find('\n');
+            const auto count = lf == std::string_view::npos ? available_.size() : lf + 1;
+            if (count > kMaxHttpLineBytes - value.size() || count > kMaxHttpMetadataBytes - metadata_) {
+                throw std::runtime_error("HTTP response metadata is too large.");
+            }
+            metadata_ += count;
+            value.append(available_.substr(0, count));
+            available_.remove_prefix(count);
+            if (lf != std::string_view::npos) {
+                if (!value.ends_with("\r\n")) {
+                    throw std::runtime_error("Invalid HTTP line terminator.");
+                }
+                value.resize(value.size() - 2);
+                return value;
+            }
+        }
+        throw std::runtime_error("Truncated HTTP response metadata.");
+    }
+
+    void append(std::string& body, std::size_t count)
+    {
+        if (count > kMaxHttpBodyBytes - body.size()) {
+            throw std::runtime_error("HTTP response body is too large.");
+        }
+        while (count > 0) {
+            if (!fill()) {
+                throw std::runtime_error("Truncated HTTP response body.");
+            }
+            const auto take = std::min(count, available_.size());
+            body.append(available_.substr(0, take));
+            available_.remove_prefix(take);
+            count -= take;
         }
     }
 
-    ~WsaSession()
+    HttpSocket& socket_;
+    HttpDeadline deadline_;
+    std::array<char, 8192> buffer_{};
+    std::string_view available_;
+    std::size_t metadata_ = 0;
+};
+
+class HttpClient {
+public:
+    HttpClient(std::string host, std::uint16_t port, std::chrono::milliseconds timeout, Logger& logger,
+               std::optional<std::uint32_t> expected_pid = std::nullopt)
+        : host_(std::move(host)), port_(port), timeout_(timeout), logger_(logger)
     {
-        WSACleanup();
+        if (expected_pid) {
+            expected_peer_.emplace(*expected_pid);
+        }
     }
+
+    HttpResponse request(std::string_view method, std::string_view path, std::string_view body = {},
+                         HttpDeadline outer_deadline = HttpDeadline::max())
+    {
+        const auto deadline = std::min(outer_deadline, deadline_after(timeout_));
+        if (body.size() > kMaxHttpBodyBytes) {
+            throw std::runtime_error("HTTP request body is too large.");
+        }
+        logger_.http_request(method, body.size());
+        HttpSocket socket;
+        socket.connect_to(host_, port_, deadline);
+        if (expected_peer_) {
+            verify_driver_peer(socket.get(), *expected_peer_, deadline);
+        }
+        const auto headers = std::string(method) + " " + std::string(path) + " HTTP/1.1\r\nHost: " + host_ + ":"
+            + std::to_string(port_) + "\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: "
+            + std::to_string(body.size()) + "\r\n\r\n";
+        socket.write(headers, deadline);
+        socket.write(body, deadline);
+        auto result = HttpResponseReader(socket, deadline).response();
+        check_deadline(deadline);
+        logger_.http_response(result.status, result.body.size());
+        return result;
+    }
+
+private:
+#ifdef _WIN32
+    WinsockRuntime winsock_;
+#endif
+    std::string host_;
+    std::uint16_t port_;
+    std::chrono::milliseconds timeout_;
+    Logger& logger_;
+    std::optional<DriverPeer> expected_peer_;
 };
 
 std::uint16_t reserve_free_port()
 {
-    WsaSession wsa;
-    const auto sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock == INVALID_SOCKET) {
-        throw std::runtime_error("socket failed: " + std::to_string(WSAGetLastError()));
-    }
-
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    address.sin_port = 0;
-
-    if (bind(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR) {
-        const auto error = WSAGetLastError();
-        closesocket(sock);
-        throw std::runtime_error("bind failed: " + std::to_string(error));
-    }
-
-    int length = sizeof(address);
-    if (getsockname(sock, reinterpret_cast<sockaddr*>(&address), &length) == SOCKET_ERROR) {
-        const auto error = WSAGetLastError();
-        closesocket(sock);
-        throw std::runtime_error("getsockname failed: " + std::to_string(error));
-    }
-
-    const auto port = ntohs(address.sin_port);
-    closesocket(sock);
-    return port;
-}
-#else
-std::uint16_t reserve_free_port()
-{
-    SocketHandle socket_handle(socket(AF_INET, SOCK_STREAM, 0));
-    if (!socket_handle) {
-        throw std::runtime_error("socket failed: " + posix_error_message(errno));
-    }
-
+#ifdef _WIN32
+    WinsockRuntime wsa;
+#endif
+    HttpSocket socket_handle;
+#ifndef _WIN32
     int reuse = 1;
     setsockopt(socket_handle.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -1394,17 +1111,16 @@ std::uint16_t reserve_free_port()
     address.sin_port = 0;
 
     if (bind(socket_handle.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
-        throw std::runtime_error("bind failed: " + posix_error_message(errno));
+        throw_socket_error("bind", socket_error());
     }
 
-    socklen_t length = sizeof(address);
+    SocketLength length = sizeof(address);
     if (getsockname(socket_handle.get(), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-        throw std::runtime_error("getsockname failed: " + posix_error_message(errno));
+        throw_socket_error("getsockname", socket_error());
     }
 
     return ntohs(address.sin_port);
 }
-#endif
 
 std::string driver_file_name(Browser browser)
 {
@@ -1444,6 +1160,9 @@ std::optional<fs::path> environment_path(const char* name)
     if (written == 0) {
         return std::nullopt;
     }
+    if (written >= needed) {
+        throw std::runtime_error("Environment variable changed during driver lookup.");
+    }
     value.resize(written);
     return fs::path(value);
 #else
@@ -1458,59 +1177,72 @@ std::optional<fs::path> environment_path(const char* name)
 #endif
 }
 
+bool is_driver_file(const fs::path& path)
+{
+    std::error_code error;
+    if (!fs::is_regular_file(path, error)) {
+        return false;
+    }
+#ifdef _WIN32
+    return true;
+#else
+    return access(path.c_str(), X_OK) == 0;
+#endif
+}
+
+fs::path explicit_driver(const fs::path& path)
+{
+    const auto absolute = fs::absolute(path);
+    if (!is_driver_file(absolute)) {
+        throw std::runtime_error("Invalid WebDriver executable: " + path_to_utf8(absolute));
+    }
+    return absolute;
+}
+
 std::optional<fs::path> search_path(const std::string& file_name)
 {
+    const auto path_env = environment_path("PATH");
+    if (!path_env) {
+        return std::nullopt;
+    }
+    using String = fs::path::string_type;
+    String directory;
 #ifdef _WIN32
-    const auto wide_name = utf8_to_wide(file_name);
-    std::array<wchar_t, MAX_PATH> stack_buffer{};
-    const auto stack_buffer_size = checked_dword_size(stack_buffer.size(), "PATH search buffer");
-    const auto size = SearchPathW(nullptr, wide_name.c_str(), nullptr, stack_buffer_size, stack_buffer.data(), nullptr);
-    if (size == 0) {
-        return std::nullopt;
-    }
-    if (size < stack_buffer.size()) {
-        return fs::path(stack_buffer.data());
-    }
-    if (size > 32767) {
-        return std::nullopt;
-    }
-
-    std::wstring dynamic_buffer(size + 1, L'\0');
-    const auto dynamic_buffer_size = checked_dword_size(dynamic_buffer.size(), "PATH search buffer");
-    const auto dynamic_size = SearchPathW(nullptr, wide_name.c_str(), nullptr, dynamic_buffer_size, dynamic_buffer.data(), nullptr);
-    if (dynamic_size == 0 || dynamic_size >= dynamic_buffer.size()) {
-        return std::nullopt;
-    }
-    dynamic_buffer.resize(dynamic_size);
-    return fs::path(dynamic_buffer);
+    constexpr auto separator = L';';
+    bool quoted = false;
 #else
-    const char* path_env = std::getenv("PATH");
-    if (path_env == nullptr) {
-        return std::nullopt;
-    }
-
-    std::stringstream paths(path_env);
-    std::string directory;
-    while (std::getline(paths, directory, ':')) {
-        if (directory.empty()) {
-            directory = ".";
+    constexpr auto separator = ':';
+#endif
+    // The extra delimiter processes the last entry using the same rules.
+    for (const auto ch : path_env->native() + separator) {
+#ifdef _WIN32
+        if (ch == L'"') {
+            quoted = !quoted;
+            continue;
         }
-        const auto candidate = fs::path(directory) / file_name;
-        if (fs::exists(candidate) && access(candidate.c_str(), X_OK) == 0) {
-            return candidate;
+        if (quoted || ch != separator) {
+#else
+        if (ch != separator) {
+#endif
+            directory.push_back(ch);
+            continue;
+        }
+        const fs::path base(directory);
+        directory.clear();
+        if (base.is_absolute()) {
+            const auto candidate = base / file_name;
+            if (is_driver_file(candidate)) {
+                return candidate;
+            }
         }
     }
     return std::nullopt;
-#endif
 }
 
 fs::path resolve_driver_executable(Browser browser, const fs::path& configured)
 {
     if (!configured.empty()) {
-        if (!fs::exists(configured)) {
-            throw std::runtime_error("Configured WebDriver executable was not found: " + path_to_utf8(configured));
-        }
-        return fs::absolute(configured);
+        return explicit_driver(configured);
     }
 
     const std::vector<const char*> env_names = [&] {
@@ -1526,29 +1258,19 @@ fs::path resolve_driver_executable(Browser browser, const fs::path& configured)
     }();
 
     for (const auto* name : env_names) {
-        if (const auto value = environment_path(name); value && fs::exists(*value)) {
-            return fs::absolute(*value);
+        if (const auto value = environment_path(name)) {
+            return explicit_driver(*value);
         }
     }
 
     const auto file_name = driver_file_name(browser);
-    const std::vector<fs::path> local_candidates{
-        fs::current_path() / file_name,
-        fs::current_path() / "drivers" / file_name
-    };
-    for (const auto& candidate : local_candidates) {
-        if (fs::exists(candidate)) {
-            return fs::absolute(candidate);
-        }
-    }
-
-    if (const auto found = search_path(file_name); found && fs::exists(*found)) {
-        return fs::absolute(*found);
+    if (const auto found = search_path(file_name)) {
+        return *found;
     }
 
     throw std::runtime_error(
-        "WebDriver executable was not found. Put " + file_name +
-        " on PATH, place it in ./drivers, or pass ServiceOptions::driver_executable.");
+        "WebDriver executable was not found. Set ServiceOptions::driver_executable "
+        "or install " + file_name + " in an absolute directory on PATH.");
 }
 
 #ifdef _WIN32
@@ -1621,84 +1343,50 @@ public:
             command_line += quote_argument(argument);
         }
 
-        SECURITY_ATTRIBUTES security_attributes{};
-        security_attributes.nLength = sizeof(security_attributes);
-        security_attributes.bInheritHandle = TRUE;
+        detail::LogFile input(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        auto output = options_.log_path.empty()
+            ? detail::LogFile(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
+            : detail::open_log(options_.log_path);
+        if (input.get() == INVALID_HANDLE_VALUE || output.get() == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("Cannot prepare driver standard I/O.");
 
-        input_handle_ = CreateFileW(
-            L"NUL",
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &security_attributes,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr);
-        if (input_handle_ == INVALID_HANDLE_VALUE) {
-            throw std::runtime_error("Failed to open NUL for driver input: " + win32_error_message(GetLastError()));
+        SIZE_T size{};
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        if (!size) throw std::runtime_error("Cannot size the driver startup attributes.");
+        std::vector<std::byte> storage(size);
+        const auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (!InitializeProcThreadAttributeList(list, 1, 0, &size))
+            throw std::runtime_error("Cannot initialize the driver startup attributes.");
+        std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>,
+            decltype(&DeleteProcThreadAttributeList)> attributes(list, DeleteProcThreadAttributeList);
+        std::array<HANDLE, 2> handles{input.get(), output.get()};
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = input.get();
+        startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = output.get();
+        startup.lpAttributeList = list;
+        logger_.log("Starting WebDriver service.");
+        // These two local handles close on return, including failed launches.
+        for (HANDLE handle : handles) {
+            if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
+                throw std::runtime_error("Cannot redirect driver standard I/O.");
         }
-
-        if (!options_.log_path.empty()) {
-            const auto parent = options_.log_path.parent_path();
-            if (!parent.empty()) {
-                fs::create_directories(parent);
-            }
-            log_handle_ = CreateFileW(
-                options_.log_path.c_str(),
-                FILE_APPEND_DATA,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &security_attributes,
-                OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (log_handle_ == INVALID_HANDLE_VALUE) {
-                throw std::runtime_error("Failed to open driver log: " + win32_error_message(GetLastError()));
-            }
-            SetFilePointer(log_handle_, 0, nullptr, FILE_END);
-        } else {
-            log_handle_ = CreateFileW(
-                L"NUL",
-                GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                &security_attributes,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                nullptr);
-            if (log_handle_ == INVALID_HANDLE_VALUE) {
-                throw std::runtime_error("Failed to open NUL for driver output: " + win32_error_message(GetLastError()));
-            }
-        }
-
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        startup.dwFlags |= STARTF_USESTDHANDLES;
-        startup.hStdOutput = log_handle_;
-        startup.hStdError = log_handle_;
-        startup.hStdInput = input_handle_;
-
-        std::vector<wchar_t> mutable_command(command_line.begin(), command_line.end());
-        mutable_command.push_back(L'\0');
-
-        logger_.log("Starting WebDriver service: " + wide_to_utf8(command_line));
-        if (!CreateProcessW(
-                executable_.c_str(),
-                mutable_command.data(),
-                nullptr,
-                nullptr,
-                TRUE,
-                CREATE_NO_WINDOW,
-                nullptr,
-                nullptr,
-                &startup,
-                &process_info_)) {
+        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(),
+                sizeof(handles), nullptr, nullptr))
+            throw std::runtime_error("Cannot restrict driver handle inheritance.");
+        if (!CreateProcessW(executable_.c_str(), command_line.data(), nullptr, nullptr, TRUE,
+                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                &startup.StartupInfo, &process_info_))
             throw std::runtime_error("CreateProcessW failed: " + win32_error_message(GetLastError()));
-        }
         started_ = true;
     }
 
     void stop() noexcept
     {
         if (!started_) {
-            close_log_handle();
             return;
         }
 
@@ -1719,7 +1407,6 @@ public:
             CloseHandle(process_info_.hProcess);
             process_info_.hProcess = nullptr;
         }
-        close_log_handle();
         started_ = false;
     }
 
@@ -1728,19 +1415,9 @@ public:
         return port_;
     }
 
-private:
-    void close_log_handle() noexcept
-    {
-        if (log_handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(log_handle_);
-            log_handle_ = INVALID_HANDLE_VALUE;
-        }
-        if (input_handle_ != INVALID_HANDLE_VALUE) {
-            CloseHandle(input_handle_);
-            input_handle_ = INVALID_HANDLE_VALUE;
-        }
-    }
+    std::uint32_t process_id() const noexcept { return process_info_.dwProcessId; }
 
+private:
     ServiceOptions options_;
     Browser browser_ = Browser::Firefox;
     bool keep_alive_ = false;
@@ -1748,37 +1425,9 @@ private:
     fs::path executable_;
     std::uint16_t port_ = 0;
     PROCESS_INFORMATION process_info_{};
-    HANDLE log_handle_ = INVALID_HANDLE_VALUE;
-    HANDLE input_handle_ = INVALID_HANDLE_VALUE;
     bool started_ = false;
 };
 #else
-std::string command_for_log(const std::vector<std::string>& arguments)
-{
-    std::ostringstream stream;
-    bool first = true;
-    for (const auto& argument : arguments) {
-        if (!first) {
-            stream << ' ';
-        }
-        first = false;
-        if (argument.find_first_of(" \t\"'\\") == std::string::npos) {
-            stream << argument;
-        } else {
-            stream << '\'';
-            for (const auto ch : argument) {
-                if (ch == '\'') {
-                    stream << "'\\''";
-                } else {
-                    stream << ch;
-                }
-            }
-            stream << '\'';
-        }
-    }
-    return stream.str();
-}
-
 class DriverService {
 public:
     DriverService(const ServiceOptions& options, Browser browser, bool keep_alive, Logger& logger)
@@ -1822,53 +1471,50 @@ public:
             arguments.push_back(item);
         }
 
-        if (!options_.log_path.empty()) {
-            const auto parent = options_.log_path.parent_path();
-            if (!parent.empty()) {
-                fs::create_directories(parent);
-            }
+        auto output = options_.log_path.empty()
+            ? detail::LogFile(open("/dev/null", O_WRONLY | O_CLOEXEC))
+            : detail::open_log(options_.log_path);
+        if (output.get() < 0) throw std::runtime_error("Cannot redirect driver output.");
+        std::vector<char*> argv;
+        argv.reserve(arguments.size() + 1);
+        for (auto& argument : arguments) {
+            argv.push_back(argument.data());
         }
+        argv.push_back(nullptr);
 
-        logger_.log("Starting WebDriver service: " + command_for_log(arguments));
-        pid_ = fork();
-        if (pid_ < 0) {
-            throw std::runtime_error("fork failed: " + posix_error_message(errno));
-        }
-
-        if (pid_ == 0) {
+        struct ChildArgs { char** argv; int output; } child_args{argv.data(), output.get()};
+        auto exec_driver = [](void* raw) -> int {
+            const auto& child = *static_cast<const ChildArgs*>(raw);
+            // The host may have closed one or more standard descriptors.
+            const int log_fd = child.output > STDERR_FILENO
+                ? child.output : fcntl(child.output, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
             const int input_fd = open("/dev/null", O_RDONLY);
-            if (input_fd >= 0) {
-                dup2(input_fd, STDIN_FILENO);
-                if (input_fd > STDERR_FILENO) {
-                    close(input_fd);
-                }
+            if (log_fd < 0 || input_fd < 0 || dup2(input_fd, STDIN_FILENO) < 0 ||
+                dup2(log_fd, STDOUT_FILENO) < 0 || dup2(log_fd, STDERR_FILENO) < 0) {
+                _exit(127);
             }
-
-            int output_fd = -1;
-            if (!options_.log_path.empty()) {
-                const auto log_path = path_to_utf8(options_.log_path);
-                output_fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-            } else {
-                output_fd = open("/dev/null", O_WRONLY);
+            if (input_fd > STDERR_FILENO) {
+                close(input_fd);
             }
-            if (output_fd >= 0) {
-                dup2(output_fd, STDOUT_FILENO);
-                dup2(output_fd, STDERR_FILENO);
-                if (output_fd > STDERR_FILENO) {
-                    close(output_fd);
-                }
-            }
-
-            std::vector<char*> argv;
-            argv.reserve(arguments.size() + 1);
-            for (auto& argument : arguments) {
-                argv.push_back(argument.data());
-            }
-            argv.push_back(nullptr);
-            execv(argv[0], argv.data());
+            execv(child.argv[0], child.argv);
             _exit(127);
-        }
-
+        };
+        // CLONE_PIDFD returns the child identity in the same operation that
+        // creates it. The child has its own address space and only redirects I/O and execs.
+        std::vector<std::max_align_t> child_stack(128 * 1024 / sizeof(std::max_align_t));
+        // Reject unsupported kernels or seccomp profiles before creating a child.
+        detail::LogFile self_pidfd(static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0)));
+        siginfo_t probe{};
+        if (self_pidfd.get() < 0 || syscall(SYS_pidfd_send_signal, self_pidfd.get(), 0, nullptr, 0) < 0 ||
+            waitid(P_PIDFD, static_cast<id_t>(self_pidfd.get()), &probe, WEXITED | WNOHANG) != -1 ||
+            errno != ECHILD)
+            throw std::runtime_error("Driver auto-start requires Linux pidfd signaling and wait support.");
+        int fd = -1;
+        logger_.log("Starting WebDriver service.");
+        pid_ = clone(exec_driver, child_stack.data() + child_stack.size(),
+                     CLONE_PIDFD | SIGCHLD, &child_args, &fd);
+        if (pid_ < 0) throw std::runtime_error("Cannot start driver with pidfd: " + posix_error_message(errno));
+        process_fd_.emplace(fd);
         started_ = true;
     }
 
@@ -1878,25 +1524,23 @@ public:
             return;
         }
 
-        if (pid_ > 0) {
-            int status = 0;
-            if (waitpid(pid_, &status, WNOHANG) == 0 && !keep_alive_) {
-                kill(pid_, SIGTERM);
-                const auto deadline = std::chrono::steady_clock::now() + kDriverShutdownGracePeriod;
-                while (std::chrono::steady_clock::now() < deadline) {
-                    if (waitpid(pid_, &status, WNOHANG) == pid_) {
-                        pid_ = -1;
-                        break;
-                    }
-                    std::this_thread::sleep_for(50ms);
-                }
-                if (pid_ > 0) {
-                    kill(pid_, SIGKILL);
-                    waitpid(pid_, &status, 0);
-                }
-            }
+        const int fd = process_fd_->get();
+        int wait_flags = WEXITED | WNOHANG;
+        if (!keep_alive_ && syscall(SYS_pidfd_send_signal, fd, SIGTERM, nullptr, 0) == 0) {
+            pollfd process{fd, POLLIN, 0};
+            const auto deadline = std::chrono::steady_clock::now() + kDriverShutdownGracePeriod;
+            int ready;
+            do {
+                const auto remaining = deadline - std::chrono::steady_clock::now();
+                const auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+                ready = poll(&process, 1, static_cast<int>((std::max)(0LL, static_cast<long long>(ms))));
+            } while (ready < 0 && errno == EINTR && std::chrono::steady_clock::now() < deadline);
+            if (ready > 0 || syscall(SYS_pidfd_send_signal, fd, SIGKILL, nullptr, 0) == 0)
+                wait_flags = WEXITED;
         }
-
+        siginfo_t status{};
+        while (waitid(P_PIDFD, static_cast<id_t>(fd), &status, wait_flags) < 0 && errno == EINTR) {}
+        process_fd_.reset();
         pid_ = -1;
         started_ = false;
     }
@@ -1906,6 +1550,8 @@ public:
         return port_;
     }
 
+    std::uint32_t process_id() const noexcept { return static_cast<std::uint32_t>(pid_); }
+
 private:
     ServiceOptions options_;
     Browser browser_ = Browser::Firefox;
@@ -1914,6 +1560,7 @@ private:
     fs::path executable_;
     std::uint16_t port_ = 0;
     pid_t pid_ = -1;
+    std::optional<detail::LogFile> process_fd_;
     bool started_ = false;
 };
 #endif
@@ -2004,7 +1651,7 @@ std::pair<std::string, std::string> protocol_locator(const By& by)
 {
     switch (by.strategy) {
     case LocatorStrategy::Id:
-        return {"css selector", "#" + css_escape_identifier(by.value)};
+        return {"css selector", "[id=" + css_string_literal(by.value) + "]"};
     case LocatorStrategy::Name:
         return {"css selector", "[name=" + css_string_literal(by.value) + "]"};
     case LocatorStrategy::CssSelector:
@@ -2087,53 +1734,6 @@ const std::string& WebDriverError::method() const noexcept { return method_; }
 const std::string& WebDriverError::path() const noexcept { return path_; }
 const std::string& WebDriverError::response_body() const noexcept { return response_body_; }
 
-WebElement::WebElement(WebDriver* driver, std::string element_id)
-    : driver_(driver), id_(std::move(element_id))
-{
-}
-
-const std::string& WebElement::id() const noexcept { return id_; }
-
-std::string WebElement::text()
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    return driver_->element_text(id_);
-}
-
-std::string WebElement::attribute(std::string_view name)
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    return driver_->element_attribute(id_, name);
-}
-
-void WebElement::click()
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    driver_->element_click(id_);
-}
-
-void WebElement::clear()
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    driver_->element_clear(id_);
-}
-
-void WebElement::send_keys(std::string_view text)
-{
-    if (driver_ == nullptr) {
-        throw std::logic_error("WebElement is not attached to a WebDriver.");
-    }
-    driver_->element_send_keys(id_, text);
-}
-
 class WebDriver::Impl {
 public:
     explicit Impl(WebDriverConfig config)
@@ -2154,7 +1754,8 @@ public:
             throw std::runtime_error("ServiceOptions::port must be set when auto_start is false.");
         }
 
-        http_ = std::make_unique<HttpClient>("127.0.0.1", port, config_.http_timeout, logger_);
+        const auto peer_pid = service_ ? std::optional(service_->process_id()) : std::nullopt;
+        http_ = std::make_unique<HttpClient>("127.0.0.1", port, config_.http_timeout, logger_, peer_pid);
         wait_until_ready();
         create_session();
     }
@@ -2163,8 +1764,8 @@ public:
     {
         try {
             quit();
-        } catch (const std::exception& error) {
-            logger_.log(std::string("Ignoring error during WebDriver shutdown: ") + error.what());
+        } catch (const std::exception&) {
+            logger_.log("WebDriver shutdown failed.");
         }
     }
 
@@ -2185,7 +1786,7 @@ public:
         return json_string_at(response, {"value"});
     }
 
-    WebElement find_element(WebDriver* owner, const By& by)
+    WebElement find_element(const std::shared_ptr<Impl>& owner, const By& by)
     {
         const auto [using_value, locator_value] = protocol_locator(by);
         const auto response = command(
@@ -2199,7 +1800,7 @@ public:
         return WebElement(owner, element_id_from_json(*value));
     }
 
-    std::vector<WebElement> find_elements(WebDriver* owner, const By& by)
+    std::vector<WebElement> find_elements(const std::shared_ptr<Impl>& owner, const By& by)
     {
         const auto [using_value, locator_value] = protocol_locator(by);
         const auto response = command(
@@ -2278,16 +1879,13 @@ public:
 
     void quit()
     {
-        if (!session_active_) {
+        if (session_id_.empty()) {
             return;
         }
-        try {
-            command("DELETE", session_path(""));
-        } catch (...) {
-            session_active_ = false;
-            throw;
-        }
+        // Keep the ID until the driver confirms deletion; ordinary operations stop now.
         session_active_ = false;
+        command("DELETE", session_path(""));
+        session_id_.clear();
     }
 
     bool active() const noexcept
@@ -2298,20 +1896,26 @@ public:
 private:
     void wait_until_ready()
     {
-        const auto deadline = std::chrono::steady_clock::now() + config_.service.startup_timeout;
+        const auto deadline = deadline_after(config_.service.startup_timeout);
         std::string last_error;
         while (std::chrono::steady_clock::now() < deadline) {
             try {
-                const auto response = http_->request("GET", "/status");
-                if (response.status >= 200 && response.status < 500) {
-                    logger_.log("WebDriver service is ready.");
-                    return;
+                const auto response = http_->request("GET", "/status", {}, deadline);
+                if (response.status == 200) {
+                    const auto parsed = parse_body_or_null(response.body);
+                    const auto* value = parsed.find("value");
+                    const auto* ready = value ? value->find("ready") : nullptr;
+                    if (ready && ready->is_true()) {
+                        check_deadline(deadline);
+                        logger_.log("WebDriver service is ready.");
+                        return;
+                    }
                 }
                 last_error = "HTTP status " + std::to_string(response.status);
             } catch (const std::exception& error) {
                 last_error = error.what();
             }
-            std::this_thread::sleep_for(200ms);
+            std::this_thread::sleep_until(std::min(deadline, HttpClock::now() + 200ms));
         }
         throw std::runtime_error("Timed out waiting for WebDriver service. Last error: " + last_error);
     }
@@ -2327,7 +1931,7 @@ private:
             throw std::runtime_error("New session response did not contain sessionId.");
         }
         session_active_ = true;
-        logger_.log("Created WebDriver session: " + session_id_);
+        logger_.log("Created WebDriver session.");
     }
 
     Json command(std::string_view method, std::string_view path, const Json& payload = Json(nullptr))
@@ -2346,6 +1950,10 @@ private:
                 response.body);
         }
 
+        if (method == "DELETE" && response.status == 404 &&
+            json_string_at(parsed, {"value", "error"}) == "invalid session id") {
+            return parsed;
+        }
         if (response.status < 200 || response.status >= 300) {
             throw WebDriverError(
                 webdriver_error_message(parsed, response.status, method, path),
@@ -2376,7 +1984,7 @@ private:
 };
 
 WebDriver::WebDriver(WebDriverConfig config)
-    : impl_(std::make_unique<Impl>(std::move(config)))
+    : impl_(std::make_shared<Impl>(std::move(config)))
 {
 }
 
@@ -2409,19 +2017,41 @@ WebDriver WebDriver::edge(bool headless)
     return WebDriver(std::move(config));
 }
 
-void WebDriver::get(std::string_view url) { impl_->get(url); }
-std::string WebDriver::current_url() { return impl_->current_url(); }
-std::string WebDriver::title() { return impl_->title(); }
-WebElement WebDriver::find_element(const By& by) { return impl_->find_element(this, by); }
-std::vector<WebElement> WebDriver::find_elements(const By& by) { return impl_->find_elements(this, by); }
-std::vector<std::string> WebDriver::execute_script_strings(std::string_view script) { return impl_->execute_script_strings(script); }
-void WebDriver::set_implicit_wait(std::chrono::milliseconds timeout) { impl_->set_implicit_wait(timeout); }
-void WebDriver::quit() { impl_->quit(); }
+WebDriver::Impl& WebDriver::session() const
+{
+    if (!active()) throw std::logic_error("WebDriver session is not active.");
+    return *impl_;
+}
+
+void WebDriver::get(std::string_view url) { session().get(url); }
+std::string WebDriver::current_url() { return session().current_url(); }
+std::string WebDriver::title() { return session().title(); }
+WebElement WebDriver::find_element(const By& by) { return session().find_element(impl_, by); }
+std::vector<WebElement> WebDriver::find_elements(const By& by) { return session().find_elements(impl_, by); }
+std::vector<std::string> WebDriver::execute_script_strings(std::string_view script) { return session().execute_script_strings(script); }
+void WebDriver::set_implicit_wait(std::chrono::milliseconds timeout) { session().set_implicit_wait(timeout); }
+void WebDriver::quit() { if (impl_) impl_->quit(); }
 bool WebDriver::active() const noexcept { return impl_ != nullptr && impl_->active(); }
-std::string WebDriver::element_text(const std::string& element_id) { return impl_->element_text(element_id); }
-std::string WebDriver::element_attribute(const std::string& element_id, std::string_view name) { return impl_->element_attribute(element_id, name); }
-void WebDriver::element_click(const std::string& element_id) { impl_->element_click(element_id); }
-void WebDriver::element_clear(const std::string& element_id) { impl_->element_clear(element_id); }
-void WebDriver::element_send_keys(const std::string& element_id, std::string_view text) { impl_->element_send_keys(element_id, text); }
+WebElement::WebElement(std::weak_ptr<WebDriver::Impl> driver, std::string element_id)
+    : driver_(std::move(driver)), id_(std::move(element_id))
+{
+}
+
+const std::string& WebElement::id() const noexcept { return id_; }
+
+std::shared_ptr<WebDriver::Impl> WebElement::session() const
+{
+    auto driver = driver_.lock();
+    if (!driver || !driver->active()) {
+        throw std::logic_error("WebElement is not attached to an active WebDriver session.");
+    }
+    return driver;
+}
+
+std::string WebElement::text() { return session()->element_text(id_); }
+std::string WebElement::attribute(std::string_view name) { return session()->element_attribute(id_, name); }
+void WebElement::click() { session()->element_click(id_); }
+void WebElement::clear() { session()->element_clear(id_); }
+void WebElement::send_keys(std::string_view text) { session()->element_send_keys(id_, text); }
 
 } // namespace cppwebdriver
